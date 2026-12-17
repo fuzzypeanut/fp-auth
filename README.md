@@ -2,6 +2,23 @@
 
 Bundled Rust authentication provider for local password, TOTP, single-use recovery codes and passkeys. The identity service owns canonical actor IDs and platform sessions. Local authentication requires no external identity provider.
 
+This is the native credential provider of [FuzzyPeanut](https://github.com/fuzzypeanut/fuzzypeanut). It was split from `components/fp-auth` of the platform repository with its history (PRD 0052, pilot) and follows the layout of the [plugin template](https://github.com/fuzzypeanut/plugin-template-rust) with the provider option. During the transition the platform repository still builds and installs its own copy; it switches to this repository's signed releases once those exist (PRD 0052 R-5 to R-7).
+
+## Develop and test
+
+You need Docker (with Compose), bash and git. Everything else runs in pinned containers.
+
+```bash
+docker build -t fp-auth:dev .   # static musl binary in a scratch image, for the host architecture
+bash tests/compat.sh            # conformance against Identity at the platform commit pinned in compat/suite.json
+bash tests/compat.sh latest     # the same against the latest platform
+bash tools/licenses.sh          # license policy; regenerates THIRD_PARTY_LICENSES.md
+```
+
+CI runs the image build and the pinned conformance suite on AMD64 and ARM64, the license policy, DCO and public-history checks on every pull request, and the latest-platform conformance weekly. See [compat/README.md](compat/README.md); every compatibility bug becomes a regression test under `tests/compat/` here and in each other repository involved. An administrator protects `main` with `bash tools/protect-main.sh`.
+
+## Configure and operate
+
 Provision the `fp_auth` database and independent credentials. Run `fp-auth migrate` with the migration role. Serve with the runtime role and mount `FP_DATABASE_URL_FILE`, the PostgreSQL CA, and `/run/fp/tls.{crt,key}`. Set `FP_BROWSER_ORIGIN` to the exact approved HTTPS browser origin, which fixes the WebAuthn relying-party ID. Set `FP_IDENTITY_ORIGIN` and mount its CA via `FP_IDENTITY_CA_FILE`. Configure the exact provider binding via `FP_PROVIDER_ID`, `FP_PROOF_ISSUER` and `FP_LOCAL_ISSUER`. Mount the dedicated Ed25519 signing key and TOTP encryption key via `FP_PROOF_PRIVATE_KEY_FILE` and `FP_TOTP_KEY_FILE`. The TOTP key file contains 32 random bytes encoded as unpadded base64url. Retain the credential database and its key under approved custody.
 
 In the separate operator boundary run `fp-auth operator bootstrap LOGIN PASSWORD_FILE TOTP_FILE RECOVERY_FILE` once. Use a strong password, random 160-bit base32 TOTP secret, and two to twelve independent random 256-bit unpadded base64url recovery codes, one per line. Bind the returned provider subject to the intended canonical actor using the identity operator. Assign administrative authority separately. Subsequent accounts use `operator add-account` with the same file inputs. Schedule `operator prune-budgets` to clean old attempts and expired ceremonies.
