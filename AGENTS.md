@@ -12,6 +12,7 @@ docs/security.md before changing behavior. They bind this repository too.
 - Public contracts and data ownership do not change in this repository without the matching platform
   change. No platform source is copied in; the platform is pinned in `compat/suite.json` and fetched
   by `tests/compat.sh`.
+- This repository is the sole authoritative credential-provider implementation under PRD 0052. Changes land here only; the internal platform copy is frozen pending removal. Preserve verified signed-release bootstrap and the existing identity security gates.
 - Migrations are forward-only and run with the migration role; the runtime role cannot change the schema.
 - Everything runs in pinned containers: `docker build .`, `bash tests/compat.sh`, `bash tools/licenses.sh`.
   Never claim a check passed that you did not run.
