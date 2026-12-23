@@ -10,7 +10,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/source" "$work/oci"
 git archive "$revision" | tar -x -C "$work/source"
-docker buildx build --platform "linux/$arch" --provenance=mode=max --sbom=true \
+docker buildx build --platform "linux/$arch" --tag "ghcr.io/fuzzypeanut/fp-auth:git-$revision" --provenance=mode=max --sbom=true \
     --label "org.opencontainers.image.revision=$revision" \
     --label org.opencontainers.image.source=https://github.com/fuzzypeanut/fp-auth \
     --label org.opencontainers.image.licenses=Apache-2.0 \
