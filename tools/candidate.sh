@@ -10,7 +10,12 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/source" "$work/oci"
 git archive "$revision" | tar -x -C "$work/source"
-docker buildx build --platform "linux/$arch" --tag "ghcr.io/fuzzypeanut/fp-auth:git-$revision" --provenance=mode=max --sbom=true \
+# The classic Docker image store cannot export attestations. Use an isolated
+# builder on both developer machines and hosted runners.
+builder="fp-auth-candidate-${work##*.}"
+docker buildx create --name "$builder" --driver docker-container >/dev/null
+trap 'docker buildx rm "$builder" >/dev/null; rm -rf -- "$work"' EXIT
+docker buildx build --builder "$builder" --platform "linux/$arch" --tag "ghcr.io/fuzzypeanut/fp-auth:git-$revision" --provenance=mode=max --sbom=true \
     --label "org.opencontainers.image.revision=$revision" \
     --label org.opencontainers.image.source=https://github.com/fuzzypeanut/fp-auth \
     --label org.opencontainers.image.licenses=Apache-2.0 \
