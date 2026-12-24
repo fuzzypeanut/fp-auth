@@ -2,7 +2,10 @@
 # PRD 0052 R-5. Native, local-only release rehearsal. No credentials or registry writes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-case "${1:-}" in amd64|arm64) arch=$1 ;; *) echo 'Usage: bash tools/candidate.sh amd64|arm64' >&2; exit 2 ;; esac
+case "${1:-}" in
+    amd64|arm64|index) arch=$1 ;;
+    *) echo 'Usage: bash tools/candidate.sh amd64|arm64 or index AMD64 ARM64 NUMBER' >&2; exit 2 ;;
+esac
 revision=$(git rev-parse HEAD)
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 scanner=aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
@@ -18,8 +21,29 @@ platform=$(jq -er '.platform.commit' "$source/compat/suite.json")
 git init -q "$work/platform"
 git -C "$work/platform" remote add origin https://github.com/fuzzypeanut/fuzzypeanut
 git -C "$work/platform" fetch -q --depth=1 --filter=blob:none origin "$platform"
-git -C "$work/platform" checkout -q "$platform" -- tools/distribution/{notices.sh,notices,describe_image.py}
+git -C "$work/platform" checkout -q "$platform" -- tools/distribution/{notices.sh,notices,describe_image.py,release-image.py}
 distribution=$work/platform/tools/distribution
+if [[ "$arch" == index ]]; then
+    [[ $# == 4 && "$4" =~ ^[1-9][0-9]*$ ]] || { echo 'Usage: bash tools/candidate.sh index AMD64 ARM64 NUMBER' >&2; exit 2; }
+    mkdir "${FP_CANDIDATE_OUT:?Set FP_CANDIDATE_OUT to a new directory}"
+    docker run --rm -i --user "$(id -u):$(id -g)" --network none --read-only --cap-drop ALL \
+        --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,size=32m,mode=1777 \
+        -v "$(realpath "$2"):/amd64:ro" -v "$(realpath "$3"):/arm64:ro" -v "$source:/source:ro" \
+        -v "$distribution/release-image.py:/merge.py:ro" -v "$FP_CANDIDATE_OUT:/candidate" \
+        "$python" sh -se -- "$revision" "$4" <<'INDEX'
+revision=$1
+base=$(python -c 'import tomllib; print(tomllib.load(open("/source/Cargo.toml", "rb"))["package"]["version"])')
+digest=$(python -B /merge.py merge fp-auth "$base-dev.$2" https://github.com/fuzzypeanut/fp-auth "$revision" \
+    /amd64/fp-auth.oci.tar /arm64/fp-auth.oci.tar /candidate/layout)
+cd /candidate/layout
+python -B /source/tools/check-candidate.py index "$revision"
+# Sign the actual multi-platform index. The OCI layout's index.json only points at it.
+index="blobs/sha256/${digest#sha256:}"
+sh /source/tools/test-sign-index.sh "$index" /candidate
+echo "PASS combined fp-auth index $digest for $revision (test key only)"
+INDEX
+    exit 0
+fi
 cp "$source/LICENSE" "$source/NOTICE" "$work/source/"
 bash "$distribution/notices.sh" "$work/source" fp-auth "$arch" "$work/notices"
 cp "$source/Dockerfile" "$work/Dockerfile"
@@ -48,18 +72,10 @@ docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-n
     --tmpfs /tmp:rw,noexec,nosuid,size=16m -v "$work/oci:/image:ro" -v "$source/tools:/tools:ro" \
     -v "$work/image.tar:/candidate.tar:ro" -v "$distribution/describe_image.py:/describe_image.py:ro" \
     "$python" sh -se -- "$arch" "$revision" <<'CHECK'
-python -B /tools/check-candidate.py "$1" "$2"
+(cd /image && python -B /tools/check-candidate.py "$1" "$2")
 # Require the full notice bundle and its target dependencies in BuildKit's SPDX attestation.
 python -B /describe_image.py /candidate.tar "$1" "$2"
-cd /tmp
-openssl genpkey -algorithm ED25519 -out test.key
-openssl pkey -in test.key -pubout -out test.pub
-openssl pkeyutl -sign -rawin -inkey test.key -in /image/index.json -out signature
-verify() { openssl pkeyutl -verify -rawin -pubin -inkey test.pub -in "$1" -sigfile signature; }
-verify /image/index.json
-cp /image/index.json changed
-printf ' ' >>changed
-if verify changed >/dev/null 2>&1; then echo 'Changed index accepted' >&2; exit 1; fi
+sh /tools/test-sign-index.sh /image/index.json /tmp
 CHECK
 if [[ -n "${FP_CANDIDATE_OUT:-}" ]]; then
     mkdir "$FP_CANDIDATE_OUT"
