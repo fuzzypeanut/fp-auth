@@ -29,12 +29,15 @@ printf '\nCOPY --from=fp-notices / /usr/share/licenses/fuzzypeanut/fp-auth/\n' >
 builder="fp-auth-candidate-${work##*.}"
 docker buildx create --name "$builder" --driver docker-container >/dev/null
 trap 'docker buildx rm "$builder" >/dev/null; rm -rf -- "$work"' EXIT
+export SOURCE_DATE_EPOCH
+SOURCE_DATE_EPOCH=$(git log -1 --format=%ct "$revision")
 docker buildx build --builder "$builder" --platform "linux/$arch" --tag "ghcr.io/fuzzypeanut/fp-auth:git-$revision" --provenance=mode=max --sbom=true \
     --label "org.opencontainers.image.revision=$revision" \
+    --label "org.opencontainers.image.description=FuzzyPeanut fp-auth: development release, not for production" \
     --label org.opencontainers.image.source=https://github.com/fuzzypeanut/fp-auth \
     --label org.opencontainers.image.licenses=Apache-2.0 \
     --build-context "fp-notices=$work/notices" --file "$work/Dockerfile" \
-    --output "type=oci,dest=$work/image.tar" "$source"
+    --output "type=oci,dest=$work/image.tar,rewrite-timestamp=true" "$source"
 tar -xf "$work/image.tar" -C "$work/oci"
 docker run --rm --cap-drop ALL --security-opt no-new-privileges -v "$work/oci:/image:ro" "$scanner" \
     image --no-progress --input /image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 \
@@ -60,8 +63,9 @@ if verify changed >/dev/null 2>&1; then echo 'Changed index accepted' >&2; exit 
 CHECK
 if [[ -n "${FP_CANDIDATE_OUT:-}" ]]; then
     mkdir "$FP_CANDIDATE_OUT"
-    tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct "$revision")" \
+    tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
         -cf "$FP_CANDIDATE_OUT/fp-auth.notices.tar" -C "$work/notices" .
+    mv "$work/report.json" "$FP_CANDIDATE_OUT/fp-auth.vulnerabilities.json"
     mv "$work/image.tar" "$FP_CANDIDATE_OUT/fp-auth.oci.tar"
 fi
 echo "PASS linux/$arch candidate $revision (test key only)"
