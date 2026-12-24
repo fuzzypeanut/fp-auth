@@ -8,8 +8,22 @@ python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404
 scanner=aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-mkdir "$work/source" "$work/oci"
-git archive "$revision" | tar -x -C "$work/source"
+source="$work/source/components/fp-auth"
+mkdir -p "$source" "$work/oci"
+git archive "$revision" | tar -x -C "$source"
+# Reuse the release tooling from the compatibility pin. The source tree for
+# the license inventory contains only this provider and its locked graph.
+platform=$(jq -er '.platform.commit' "$source/compat/suite.json")
+[[ "$platform" =~ ^[0-9a-f]{40}$ ]]
+git init -q "$work/platform"
+git -C "$work/platform" remote add origin https://github.com/fuzzypeanut/fuzzypeanut
+git -C "$work/platform" fetch -q --depth=1 --filter=blob:none origin "$platform"
+git -C "$work/platform" checkout -q "$platform" -- tools/distribution/{notices.sh,notices,describe_image.py}
+distribution=$work/platform/tools/distribution
+cp "$source/LICENSE" "$source/NOTICE" "$work/source/"
+bash "$distribution/notices.sh" "$work/source" fp-auth "$arch" "$work/notices"
+cp "$source/Dockerfile" "$work/Dockerfile"
+printf '\nCOPY --from=fp-notices / /usr/share/licenses/fuzzypeanut/fp-auth/\n' >>"$work/Dockerfile"
 # The classic Docker image store cannot export attestations. Use an isolated
 # builder on both developer machines and hosted runners.
 builder="fp-auth-candidate-${work##*.}"
@@ -19,7 +33,8 @@ docker buildx build --builder "$builder" --platform "linux/$arch" --tag "ghcr.io
     --label "org.opencontainers.image.revision=$revision" \
     --label org.opencontainers.image.source=https://github.com/fuzzypeanut/fp-auth \
     --label org.opencontainers.image.licenses=Apache-2.0 \
-    --output "type=oci,dest=$work/image.tar" "$work/source"
+    --build-context "fp-notices=$work/notices" --file "$work/Dockerfile" \
+    --output "type=oci,dest=$work/image.tar" "$source"
 tar -xf "$work/image.tar" -C "$work/oci"
 docker run --rm --cap-drop ALL --security-opt no-new-privileges -v "$work/oci:/image:ro" "$scanner" \
     image --no-progress --input /image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 \
@@ -27,9 +42,12 @@ docker run --rm --cap-drop ALL --security-opt no-new-privileges -v "$work/oci:/i
 jq -e '[.Results[] | select(.Type == "rustbinary") | .Packages[]] | length > 0' "$work/report.json" >/dev/null ||
     { echo "No Rust dependency inventory in scan" >&2; exit 1; }
 docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-    --tmpfs /tmp:rw,noexec,nosuid,size=16m -v "$work/oci:/image:ro" -v "$work/source/tools:/tools:ro" \
+    --tmpfs /tmp:rw,noexec,nosuid,size=16m -v "$work/oci:/image:ro" -v "$source/tools:/tools:ro" \
+    -v "$work/image.tar:/candidate.tar:ro" -v "$distribution/describe_image.py:/describe_image.py:ro" \
     "$python" sh -se -- "$arch" "$revision" <<'CHECK'
 python -B /tools/check-candidate.py "$1" "$2"
+# Require the full notice bundle and its target dependencies in BuildKit's SPDX attestation.
+python -B /describe_image.py /candidate.tar "$1" "$2"
 cd /tmp
 openssl genpkey -algorithm ED25519 -out test.key
 openssl pkey -in test.key -pubout -out test.pub
@@ -40,4 +58,10 @@ cp /image/index.json changed
 printf ' ' >>changed
 if verify changed >/dev/null 2>&1; then echo 'Changed index accepted' >&2; exit 1; fi
 CHECK
+if [[ -n "${FP_CANDIDATE_OUT:-}" ]]; then
+    mkdir "$FP_CANDIDATE_OUT"
+    tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct "$revision")" \
+        -cf "$FP_CANDIDATE_OUT/fp-auth.notices.tar" -C "$work/notices" .
+    mv "$work/image.tar" "$FP_CANDIDATE_OUT/fp-auth.oci.tar"
+fi
 echo "PASS linux/$arch candidate $revision (test key only)"

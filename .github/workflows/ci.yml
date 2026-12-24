@@ -61,4 +61,13 @@ jobs:
       - name: Verify the native OCI candidate with a disposable key
         env:
           ARCH: ${{ matrix.runner == 'ubuntu-24.04-arm' && 'arm64' || 'amd64' }}
+          FP_CANDIDATE_OUT: ${{ runner.temp }}/candidate
         run: bash tools/candidate.sh "$ARCH"
+      - name: Keep the verified image and its matching notices together
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fp-auth-candidate-${{ matrix.runner }}
+          path: ${{ runner.temp }}/candidate
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
