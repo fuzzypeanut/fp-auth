@@ -3,8 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 case "${1:-}" in
-    amd64|arm64|index) arch=$1 ;;
-    *) echo 'Usage: bash tools/candidate.sh amd64|arm64 or index AMD64 ARM64 NUMBER' >&2; exit 2 ;;
+    amd64|arm64|index|index-amd64) arch=$1 ;;
+    *) echo 'Usage: bash tools/candidate.sh amd64|arm64, index-amd64 AMD64 NUMBER or index AMD64 ARM64 NUMBER' >&2; exit 2 ;;
 esac
 revision=$(git rev-parse HEAD)
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
@@ -23,24 +23,39 @@ git -C "$work/platform" remote add origin https://github.com/fuzzypeanut/fuzzype
 git -C "$work/platform" fetch -q --depth=1 --filter=blob:none origin "$platform"
 git -C "$work/platform" checkout -q "$platform" -- tools/distribution/{notices.sh,notices,describe_image.py,release-image.py}
 distribution=$work/platform/tools/distribution
-if [[ "$arch" == index ]]; then
-    [[ $# == 4 && "$4" =~ ^[1-9][0-9]*$ ]] || { echo 'Usage: bash tools/candidate.sh index AMD64 ARM64 NUMBER' >&2; exit 2; }
+if [[ "$arch" == index || "$arch" == index-amd64 ]]; then
+    arm_mount=()
+    if [[ "$arch" == index ]]; then
+        [[ $# == 4 && "$4" =~ ^[1-9][0-9]*$ ]] || { echo 'Usage: bash tools/candidate.sh index AMD64 ARM64 NUMBER' >&2; exit 2; }
+        arm_mount=(-v "$(realpath "$3"):/arm64:ro")
+        number=$4
+    else
+        [[ $# == 3 && "$3" =~ ^[1-9][0-9]*$ ]] || { echo 'Usage: bash tools/candidate.sh index-amd64 AMD64 NUMBER' >&2; exit 2; }
+        number=$3
+    fi
     mkdir "${FP_CANDIDATE_OUT:?Set FP_CANDIDATE_OUT to a new directory}"
     docker run --rm -i --user "$(id -u):$(id -g)" --network none --read-only --cap-drop ALL \
         --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,size=32m,mode=1777 \
-        -v "$(realpath "$2"):/amd64:ro" -v "$(realpath "$3"):/arm64:ro" -v "$source:/source:ro" \
+        -v "$(realpath "$2"):/amd64:ro" "${arm_mount[@]}" -v "$source:/source:ro" \
         -v "$distribution/release-image.py:/merge.py:ro" -v "$FP_CANDIDATE_OUT:/candidate" \
-        "$python" sh -se -- "$revision" "$4" <<'INDEX'
+        "$python" sh -se -- "$revision" "$number" "$arch" <<'INDEX'
 revision=$1
+number=$2
+target=$3
 base=$(python -c 'import tomllib; print(tomllib.load(open("/source/Cargo.toml", "rb"))["package"]["version"])')
-digest=$(python -B /merge.py merge fp-auth "$base-dev.$2" https://github.com/fuzzypeanut/fp-auth "$revision" \
-    /amd64/fp-auth.oci.tar /arm64/fp-auth.oci.tar /candidate/layout)
+set -- merge fp-auth "$base-dev.$number" https://github.com/fuzzypeanut/fp-auth "$revision" /amd64/fp-auth.oci.tar
+if [ "$target" = index-amd64 ]; then
+    set -- --amd64-only "$@"
+else
+    set -- "$@" /arm64/fp-auth.oci.tar
+fi
+digest=$(python -B /merge.py "$@" /candidate/layout)
 cd /candidate/layout
-python -B /source/tools/check-candidate.py index "$revision"
-# Sign the actual multi-platform index. The OCI layout's index.json only points at it.
+python -B /source/tools/check-candidate.py "$target" "$revision"
+# Sign the actual image index. The OCI layout's index.json only points at it.
 index="blobs/sha256/${digest#sha256:}"
 sh /source/tools/test-sign-index.sh "$index" /candidate
-echo "PASS combined fp-auth index $digest for $revision (test key only)"
+echo "PASS fp-auth $target $digest for $revision (test key only)"
 INDEX
     exit 0
 fi

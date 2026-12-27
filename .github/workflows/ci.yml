@@ -1,4 +1,4 @@
-# Container build on AMD64 and ARM64 hosted runners, plus the license policy and inventory.
+# Container build on AMD64 hosted runners, plus the license policy and inventory.
 name: CI
 on:
   pull_request:
@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        runner: [ubuntu-24.04]  # fuzzypeanut/fuzzypeanut#246, until stable 1.0
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -51,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        runner: [ubuntu-24.04]  # fuzzypeanut/fuzzypeanut#246, until stable 1.0
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -84,12 +84,11 @@ jobs:
         with:
           pattern: fp-auth-candidate-*
           path: ${{ runner.temp }}/native
-      - name: Check both native archives and sign the combined index with a disposable key
+      - name: Check the native archive and sign the AMD64 index with a disposable key
         env:
           FP_CANDIDATE_OUT: ${{ runner.temp }}/combined
         run: |
-          bash tools/candidate.sh index "$RUNNER_TEMP/native/fp-auth-candidate-ubuntu-24.04" \
-            "$RUNNER_TEMP/native/fp-auth-candidate-ubuntu-24.04-arm" "$GITHUB_RUN_NUMBER"
+          bash tools/candidate.sh index-amd64 "$RUNNER_TEMP/native/fp-auth-candidate-ubuntu-24.04" "$GITHUB_RUN_NUMBER"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: fp-auth-test-index

@@ -89,10 +89,11 @@ if __name__ == "__main__":
     entries = json.loads(Path("index.json").read_bytes())["manifests"]
     if len(entries) == 1 and entries[0]["mediaType"] == "application/vnd.oci.image.index.v1+json":
         entries = json.loads(blob(entries[0]))["manifests"]
-    if target == "index":
-        if len(entries) != 4:
-            raise ValueError("Expected two images and their attestations")
-        for arch in ("amd64", "arm64"):
+    if target in ("index", "index-amd64"):
+        architectures = ("amd64",) if target == "index-amd64" else ("amd64", "arm64")
+        if len(entries) != 2 * len(architectures):
+            raise ValueError("Expected one image and attestation per requested architecture")
+        for arch in architectures:
             image, = [e for e in entries if e.get("platform", {}).get("architecture") == arch]
             proof, = [e for e in entries if e.get("annotations", {}).get("vnd.docker.reference.digest") == image["digest"]]
             check([image, proof], arch, revision, Path("/") / arch)

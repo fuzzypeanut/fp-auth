@@ -1,5 +1,5 @@
 # fp_auth workload image: a static musl binary in an empty (scratch) image.
-# Builds natively for the runner's architecture; CI builds linux/amd64 and linux/arm64.
+# Builds natively for the runner's architecture; CI currently builds linux/amd64 (#246).
 FROM rust@sha256:c0a38f5662afdb298898da1d70b909af4bda4e0acff2dc52aea6360a9b9c6956 AS build
 ENV CARGO_BUILD_JOBS=4
 WORKDIR /src

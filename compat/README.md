@@ -8,7 +8,7 @@ passes.
 `bash tests/compat.sh` fetches the pinned platform and runs the conformance suite (`tests/run.sh`): the
 real fp_auth and Identity binaries over TLS against PostgreSQL provisioned the way the platform deploys it,
 covering password, TOTP, recovery codes, passkeys, enrollment, authenticator replacement and
-administrator reset. CI runs it on every pull request and push on AMD64 and ARM64.
+administrator reset. CI runs it on every pull request and push on AMD64.
 `bash tests/compat.sh latest` does the same against the newest platform (its latest release tag, or `main`
 until the platform publishes releases); CI runs it weekly so a platform change that breaks fp_auth is
 reported before a release depends on it.
