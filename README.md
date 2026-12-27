@@ -2,7 +2,7 @@
 
 Bundled Rust authentication provider for local password, TOTP, single-use recovery codes and passkeys. The identity service owns canonical actor IDs and platform sessions. Local authentication requires no external identity provider.
 
-This is the native credential provider of [FuzzyPeanut](https://github.com/fuzzypeanut/fuzzypeanut). It was split from `components/fp-auth` of the platform repository with its history (PRD 0052, pilot) and follows the layout of the [plugin template](https://github.com/fuzzypeanut/plugin-template-rust) with the provider option. During the transition the platform repository still builds and installs its own copy; it switches to this repository's signed releases once those exist (PRD 0052 R-5 to R-7).
+This is the native credential provider of [FuzzyPeanut](https://github.com/fuzzypeanut/fuzzypeanut). It was split from `components/fp-auth` of the platform repository with its history (PRD 0052, pilot) and follows the layout of the [plugin template](https://github.com/fuzzypeanut/plugin-template-rust) with the provider option. The platform repository no longer has a copy: its installer builds this repository at the commit pinned in the platform's own `compat/suite.json`. It switches to this repository's signed releases once those exist (PRD 0052 R-5 and R-6).
 
 ## Develop and test
 
