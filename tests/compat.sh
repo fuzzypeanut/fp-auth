@@ -58,5 +58,6 @@ echo "PASS $count compatibility regression tests"
 
 echo
 echo "NOT RUN installation of a released fp_auth by a released platform's installer: neither has published"
-echo "        a release yet (PRD 0040, PRD 0052 R-5 and R-6)."
+echo "        a release yet (PRD 0040, PRD 0052 R-5 and R-6). tests/install.sh installs the pinned platform from"
+echo "        source with this fp_auth, in CI."
 printf '\nCompatibility checks passed against platform %s (%s).\n' "$commit" "$mode"
