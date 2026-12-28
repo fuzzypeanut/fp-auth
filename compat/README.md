@@ -13,6 +13,10 @@ administrator reset. CI runs it on every pull request and push on AMD64 and ARM6
 until the platform publishes releases); CI runs it weekly so a platform change that breaks fp_auth is
 reported before a release depends on it.
 
+`bash tests/install.sh` (CI only) goes further on AMD64: the pinned platform's own installer builds and starts this
+fp_auth, and the first administrator enrolls, signs in, opens every application and recovers in Chromium. The installer
+starts fp_auth as part of the platform, so it is not admitted by the Registry as an application is.
+
 Until the platform publishes signed releases (PRD 0040), Identity is built from the platform source at the
 pinned commit. When releases exist, the suite manifest names released images instead.
 

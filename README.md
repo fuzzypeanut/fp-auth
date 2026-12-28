@@ -15,7 +15,7 @@ bash tests/compat.sh latest     # the same against the latest platform
 bash tools/licenses.sh          # license policy; regenerates THIRD_PARTY_LICENSES.md
 ```
 
-CI runs the image build and the pinned conformance suite on AMD64 and ARM64, the license policy, DCO and public-history checks on every pull request, and the latest-platform conformance weekly. See [compat/README.md](compat/README.md); every compatibility bug becomes a regression test under `tests/compat/` here and in each other repository involved. An administrator protects `main` with `bash tools/protect-main.sh`.
+CI runs the image build and the pinned conformance suite on AMD64 and ARM64, the license policy, DCO and public-history checks on every pull request, and the latest-platform conformance weekly. The `Install` workflow also installs the pinned platform with this fp_auth on AMD64 and drives enrollment, sign-in and administrator recovery in Chromium. See [compat/README.md](compat/README.md); every compatibility bug becomes a regression test under `tests/compat/` here and in each other repository involved. An administrator protects `main` with `bash tools/protect-main.sh`.
 
 ## Configure and operate
 

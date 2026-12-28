@@ -1,0 +1,51 @@
+# PRD 0052 R-4: the pinned platform's own installer runs with this commit's fp_auth on a fresh AMD64 host, and the first
+# administrator enrolls, signs in and recovers in Chromium (tests/install.sh). ARM64 waits for stable 1.0
+# (fuzzypeanut/fuzzypeanut#246).
+name: Install
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: install-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      # BuildKit's gha cache reads the Actions runtime token and cache URL from the environment, which only
+      # JavaScript actions receive. The platform images are then rebuilt only when the pinned platform changes.
+      - name: Expose the Actions cache to BuildKit
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+        with:
+          script: |
+            for (const [name, value] of Object.entries(process.env)) {
+              if (!name.startsWith('ACTIONS_')) continue;
+              if (name === 'ACTIONS_RUNTIME_TOKEN') core.setSecret(value);
+              core.exportVariable(name, value);
+            }
+      - name: Install the pinned platform with this fp_auth, enroll, sign in and recover
+        env:
+          FP_BUILD_CACHE: type=gha
+          FP_EVIDENCE: ${{ runner.temp }}/evidence
+        run: |
+          # Reclaim only the unused Android SDK and .NET on this disposable runner.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          bash tests/install.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: install-evidence-${{ matrix.runner }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: ignore
+          retention-days: 14
