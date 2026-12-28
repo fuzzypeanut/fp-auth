@@ -55,7 +55,14 @@ docker build -q -t fp-ci-browser:local -f "$platform/components/shell/tests/Dock
 
 step 'Installing the platform with its own installer (Compose) and this fp_auth'
 started=$(date +%s)
-installer install 2>&1 | tee "$work/install.out"
+# CI logs are public, and the installer ends with the first administrator's one-time enrollment invitation. The log gets
+# the output without any line that is only such a 43-character token; the check fails if the invitation shows anyway.
+installer install 2>&1 | tee "$work/install.out" |
+    sed -u -E '/^[[:space:]]*[A-Za-z0-9_-]{43}[[:space:]]*$/d' | tee "$work/install.log"
+shown=0
+grep -qF -f "$FP_HOME/runtime/credentials/enrollment-invitation" "$work/install.log" || shown=$?
+[[ -s "$FP_HOME/runtime/credentials/enrollment-invitation" && $shown == 1 ]] ||
+    { echo 'FAIL the log shows the enrollment invitation, or that could not be checked' >&2; exit 1; }
 grep -qF "fp-auth: the local checkout $PWD (FP_COMPONENT_DIR_FP_AUTH)" "$work/install.out" ||
     { echo 'FAIL the installer did not build fp_auth from this checkout' >&2; exit 1; }
 image=$(docker image inspect "fuzzypeanut-fp-auth:$(cat "$FP_HOME/tag")" --format '{{.Id}}')
