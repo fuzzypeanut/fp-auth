@@ -1,5 +1,6 @@
 mod audit;
 mod authenticator;
+mod browsers;
 mod credentials;
 mod enrollment;
 mod limits;
@@ -131,17 +132,30 @@ async fn remember_actor(db: impl sqlx::PgExecutor<'_>, subject: Uuid, session: &
 /// request that Identity does not answer, or that the Gateway gives up, leaves it valid. The session leaves this
 /// service only after the commit, so one code never gives two. Identity may keep a session whose handle nobody
 /// received. A refusal by Identity spends the code.
-async fn sign_in(app: &App, factors: Factors, attempt: Attempt) -> Result<Response> {
+async fn sign_in(app: &App, headers: &HeaderMap, factors: Factors, attempt: Attempt) -> Result<Response> {
     let Some((mut tx, (subject, ..))) = credentials::accept_factors(&app.db,&app.key,&app.dummy,factors).await?
         else { return Ok(failure(StatusCode::UNAUTHORIZED,"AUTHENTICATION_REQUIRED")) };
-    let session = unless_dropped(app,subject,async {
-        let session = establish(app,subject).await?;
-        if let Some(session) = &session { remember_actor(&mut *tx,subject,session).await?; }
+    let reply = unless_dropped(app,subject,async {
+        let reply = begin_session(app,&mut tx,headers,subject).await?;
         tx.commit().await?;
-        Ok::<_,anyhow::Error>(session)
+        Ok::<_,anyhow::Error>(reply)
     }).await;
     attempt.succeeded().await;
-    Ok(session?.map_or_else(unavailable,session_response))
+    reply
+}
+
+/// The session of an account whose factors were right, and the browser that it is remembered in. An account that
+/// Identity refuses, for example because it is suspended, is remembered nowhere any more.
+async fn begin_session(app: &App, db: &mut sqlx::PgConnection, headers: &HeaderMap, subject: Uuid) -> Result<Response> {
+    let Some(session) = establish(app,subject).await? else {
+        browsers::forget(db,subject).await?;
+        return Ok(unavailable());
+    };
+    remember_actor(&mut *db,subject,&session).await?;
+    let browser = browsers::remember(db,headers,subject).await?;
+    let mut res = session_response(session);
+    browsers::set_cookie(&mut res,&browser);
+    Ok(res)
 }
 
 /// Finishes a sign-in whose factors were right. If the caller drops the connection meanwhile, that gets an event of its
@@ -206,7 +220,7 @@ async fn password_flow(app: Arc<App>, peer: SocketAddr, headers: HeaderMap,
         Err(refused) => return refused,
     };
     let factors = Factors { login:body.login,password:body.password,code:body.code,recovery };
-    if signs_in { return sign_in(&app,factors,attempt).await.unwrap_or_else(|_| unavailable()); }
+    if signs_in { return sign_in(&app,&headers,factors,attempt).await.unwrap_or_else(|_| unavailable()); }
     match credentials::verify_factors(&app.db,&app.key,&app.dummy,factors).await {
         Ok(Some((subject,previous,generation))) => {
             attempt.succeeded().await;

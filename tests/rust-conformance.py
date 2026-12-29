@@ -253,6 +253,84 @@ def verify_limits(request, local_account, gateway):
           "successful ones do not count, and only the Gateway states an address")
 
 
+def verify_known_browsers(request, admin, local_account, gateway, database):
+    """A browser on which an account has signed in has its own limit, so others cannot keep the owner out."""
+    import psycopg
+    owner, partner = local_account("browser-owner", 12), local_account("browser-partner", 4)
+    addresses = iter(range(1, 65536))
+
+    def attempt(account, code, browser=None, password=None):
+        proof = jwt(gateway, {"iss":"fixture-gateway","sub":"fixture-gateway","aud":"fp.auth","scope":"auth:client-address",
+                              "address":f"2001:db8:1:{next(addresses):x}::1","exp":int(time.time())+4}, "fp-client-address+jwt")
+        status, headers, _ = request(AUTH+"/recover", {"login":account["login"],"password":password or account["password"],
+            "code":code}, cookie=browser, headers={"X-FP-Client-Address":proof})
+        cookies = headers.get_all("Set-Cookie") or []
+        return status, next((cookie for cookie in cookies if cookie.startswith("__Host-fp_browser=")), None), cookies
+
+    def right(account, browser=None):
+        status, cookie, cookies = attempt(account, account["codes"].pop(), browser)
+        assert (cookie is not None) == (status == 200), (status, cookies)
+        return status, cookie and cookie.split(";",1)[0], cookie, cookies
+
+    def guess(account):
+        while (reply := attempt(account, token(), password=token()))[0] != 429:
+            assert reply[0] == 401 and not reply[2], reply
+
+    def rows(account):
+        with psycopg.connect(database, autocommit=True) as db:
+            return db.execute("SELECT count(*) FROM known_browser WHERE account_id=%s", (account["subject"],)).fetchone()[0]
+
+    def minute():
+        time.sleep(60 - time.time() % 60 + .1)
+
+    minute()
+    _, first, attributes, cookies = right(owner)
+    assert all(flag in attributes for flag in ("Path=/","HttpOnly","Secure","SameSite=Strict","Max-Age=7776000")), attributes
+    session = next(cookie for cookie in cookies if cookie.startswith("__Host-fp_session=")).split(";",1)[0]
+    status, headers, _ = request(AUTH+"/logout", {}, cookie=f"{session}; {first}")
+    assert status == 200 and "fp_browser" not in "".join(headers.get_all("Set-Cookie") or []), "signing out keeps the browser known"
+    guess(owner)
+    assert right(owner)[0] == 429, "a browser that the account does not know"
+    assert right(owner, "__Host-fp_browser=" + token())[0] == 429
+    status, second, *_ = right(owner, first)
+    assert status == 200 and second != first, "the known browser signs in, and gets a new token"
+    assert right(owner, first)[0] == 429, "the old token is spent"
+    guess(partner)
+    assert right(partner, second)[0] == 429, "a browser that knows one account is a stranger to another"
+    # The known browser may guess no more often than anybody else.
+    replies = [attempt(owner, token(), second, token())[0] for _ in range(9)]
+    assert replies == [401] * 8 + [429], replies
+    minute()
+    status, both, *_ = right(partner, second)
+    assert status == 200 and rows(owner) == rows(partner) == 1
+    guess(owner)
+    status, both, *_ = right(owner, both)
+    assert status == 200, "two accounts share a browser"
+    guess(partner)
+    assert right(partner, both)[0] == 200
+    # A row belongs to the password and the authenticator that signed in.
+    for column, other in (("password_hash","password_hash||' '"),("encrypted_totp","encrypted_totp||'x'::bytea")):
+        minute()
+        status, browser, *_ = right(owner)
+        assert status == 200
+        guess(owner)
+        with psycopg.connect(database, autocommit=True) as db:
+            previous = db.execute(f"SELECT {column} FROM local_account WHERE id=%s", (owner["subject"],)).fetchone()[0]
+            db.execute(f"UPDATE local_account SET {column}={other} WHERE id=%s", (owner["subject"],))
+        assert attempt(owner, token(), browser)[0] == 429, f"a change of {column} ends it"
+        with psycopg.connect(database, autocommit=True) as db:
+            db.execute(f"UPDATE local_account SET {column}=%s WHERE id=%s", (previous, owner["subject"]))
+    assert attempt(owner, token(), browser, token())[0] == 401
+    with psycopg.connect(database, autocommit=True) as db:
+        db.execute("UPDATE known_browser SET expires_at=clock_timestamp() WHERE account_id=%s", (owner["subject"],))
+    assert attempt(owner, token(), browser, token())[0] == 429, "it ends after its time"
+    assert rows(owner) > 0
+    admin("fp_auth","operator","retire-account",owner["subject"])
+    assert rows(owner) == 0 and rows(partner) == 1
+    print("PASS a browser that an account has signed in on keeps its own limit through sign-out, for that account only, until "
+          "it expires, the password or authenticator changes or the account is reset")
+
+
 def verify_interrupted_sign_in(request, local_account, identity, database, records):
     """A code is spent in one transaction with its session. SIGSTOP makes Identity accept a request and not answer."""
     import psycopg
@@ -829,6 +907,7 @@ def main():
         verify_interrupted_sign_in(request, local_account, processes["identity"],
             *((folder/f"{component}-migration").read_text() for component in ("identity","fp_auth")))
         verify_limits(request, local_account, fixture["gateway_key"])
+        verify_known_browsers(request, admin, local_account, fixture["gateway_key"], (folder/"fp_auth-migration").read_text())
         if os.environ.get("FP_TEST_REPLACE_AUTHENTICATOR") == "1":
             verify_authenticator_replacement(request, local_account, (folder/"fp_auth-migration").read_text())
         if os.environ.get("FP_TEST_ACCOUNT_RECOVERY") == "1":
@@ -859,6 +938,10 @@ def main():
         status, headers, _ = request(AUTH+"/recover", {**credentials, "code":codes[1]})
         assert status == 503 and headers.get("Set-Cookie") is None
         assert request(AUTH+"/recover", {**credentials, "code":codes[1]})[0] == 401, "Identity's refusal spends the code"
+        import psycopg
+        with psycopg.connect((folder/"fp_auth-migration").read_text()) as db:
+            assert not db.execute("SELECT count(*) FROM known_browser WHERE account_id=%s", (subject,)).fetchone()[0], \
+                "an account that Identity refuses is remembered on no browser"
         print("PASS operator recovery to replacement credentials preserves canonical actor; retired credentials cannot establish a session")
         for _ in range(8):
             code = request(AUTH+"/login",{**credentials,"login":"nonexistent"})[0]

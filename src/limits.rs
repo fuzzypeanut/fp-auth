@@ -8,7 +8,8 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::{net::{IpAddr, Ipv6Addr, SocketAddr}, sync::Arc, time::Duration};
 use tokio::{sync::{OwnedSemaphorePermit, Semaphore}, time::timeout};
-use crate::{App, failure, unavailable};
+use data_encoding::HEXLOWER;
+use crate::{App, browsers, failure, unavailable};
 
 /// Failed attempts in a minute. Those for an account count over all addresses.
 const ADDRESS: i32 = 60;
@@ -129,10 +130,16 @@ impl Attempt {
 }
 
 impl App {
-    /// Admits one attempt of the client, for an account if the request names one.
+    /// Admits one attempt of the client, for an account if the request names one. A browser that knows the account has
+    /// a limit of its own instead of those of the address and the account.
     pub async fn attempt(&self, headers: &HeaderMap, peer: SocketAddr, account: Option<&str>, wait: Duration)
         -> Result<Attempt, Response>
     {
+        if let Some(login) = account
+            && let Some(browser) = browsers::known(&self.db, headers, login).await.map_err(|_| unavailable())?
+        {
+            return self.admit(vec![(format!("browser:{}:{login}", HEXLOWER.encode(&browser)), ACCOUNT)], wait).await;
+        }
         let address = self.limits.client(headers, peer);
         let mut counts = vec![(format!("address:{address}"), ADDRESS)];
         // An unknown account counts like any other, so the limit does not tell which ones exist.

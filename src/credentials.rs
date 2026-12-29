@@ -209,7 +209,7 @@ pub async fn retire_subjects(db: &PgPool, subjects: &[Uuid], administrator: Opti
         let enabled: Option<bool> = sqlx::query_scalar("SELECT enabled FROM local_account WHERE id=$1 FOR UPDATE")
             .bind(subject).fetch_optional(&mut *tx).await?;
         let Some(enabled) = enabled else { continue };
-        for table in ["recovery_code", "passkey_credential", "passkey_challenge", "authenticator_replacement"] {
+        for table in ["recovery_code", "passkey_credential", "passkey_challenge", "authenticator_replacement", "known_browser"] {
             sqlx::query(&format!("DELETE FROM {table} WHERE account_id=$1")).bind(subject).execute(&mut *tx).await?;
         }
         if enabled {
@@ -232,6 +232,7 @@ pub async fn operator(db: &PgPool, key: &LessSafeKey, args: &[&str]) -> Result<(
                 .bind(Utc::now().timestamp().div_euclid(60)-1).execute(db).await?;
             sqlx::query("DELETE FROM passkey_challenge WHERE expires_at<clock_timestamp()").execute(db).await?;
             sqlx::query("DELETE FROM authenticator_replacement WHERE expires_at<clock_timestamp()").execute(db).await?;
+            sqlx::query("DELETE FROM known_browser WHERE expires_at<clock_timestamp()").execute(db).await?;
         }
         [command @ ("bootstrap" | "add-account"), login, password, seed, recovery] => {
             ensure!(valid_login(login), "invalid login");

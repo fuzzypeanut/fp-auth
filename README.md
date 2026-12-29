@@ -31,7 +31,16 @@ fp_auth counts failed attempts for each minute: 60 for one client address and 8 
 
 The Gateway states the client's address in a proof that it signs with its session key, and replaces whatever the client sent. Mount the Gateway's public key and name it in `FP_GATEWAY_KEY_FILE`. The proof has a type, audience and scope of its own, so fp_auth accepts no other proof of the Gateway here. Without the key or a valid proof, fp_auth counts the address of the connection. Behind a Gateway, all clients then share one limit. Apply migration 0011 first.
 
-While the 8 failed attempts of a minute for an account are used up, nobody can sign in to it, its owner included. This ends with the minute.
+### Known browsers
+
+After a sign-in the browser gets a random token in the cookie `__Host-fp_browser`, and fp_auth keeps only its digest. Attempts for that account from that browser have a limit of their own, 8 failed ones in a minute. They do not count for the address or the account, so others who fail there do not keep the member out. The cookie replaces no factor.
+
+- It lasts 90 days from the last sign-in, and each sign-in replaces it. Signing out keeps it. An account has at most 20 such browsers; the one that signed in longest ago gives way.
+- It helps only the accounts that signed in on that browser. fp_auth sets it only after a complete sign-in and treats an unknown one like none, so it tells nobody which accounts exist.
+- It ends when the password or the authenticator changes, when an administrator or the operator resets the account, and when Identity refuses the account a session, for example because it is suspended.
+- fp_auth does not learn that a member was removed from an organization. The cookie then stays until one of the events above or its time, and opens nothing.
+
+What remains: while the 8 failed attempts of a minute for an account are used up, its owner cannot sign in with a password on a new browser. A passkey still works, because it counts for the address only. Passkey sign-ins do not use the cookie, so when an address has used up its 60, they wait for the next minute. Apply migration 0012 first.
 
 Eight requests run at once, because each password hash needs 19 MiB. Up to 256 more wait for a place: a sign-in for at most six seconds, every other request for one. After that the answer is `503`.
 
