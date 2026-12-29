@@ -76,7 +76,6 @@ pub async fn confirm(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<
         return failure(StatusCode::BAD_REQUEST,"INVALID_REQUEST");
     }
     let Some(handle) = current_handle(&headers) else { return failure(StatusCode::UNAUTHORIZED,"AUTHENTICATION_REQUIRED") };
-    let Ok(_permit) = app.capacity.try_acquire() else { return unavailable() };
     let digest = session_digest(handle);
     let pending: Result<Option<(Uuid,String,Vec<u8>)>,_> = sqlx::query_as(
         "SELECT r.account_id,a.login,r.encrypted_totp FROM authenticator_replacement r
@@ -88,20 +87,15 @@ pub async fn confirm(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<
         Ok(None) => return unavailable_ceremony(),
         Err(_) => return unavailable(),
     };
-    match reserve(&app.db,&login,&peer.ip().to_string()).await {
-        Ok(true) => {}
-        Ok(false) => {
-            let mut res = failure(StatusCode::TOO_MANY_REQUESTS,"RATE_LIMITED");
-            res.headers_mut().insert(header::RETRY_AFTER,header::HeaderValue::from_static("60"));
-            return res;
-        }
-        Err(_) => return unavailable(),
-    }
+    let attempt = match app.attempt(&headers,peer,Some(&login),STEP).await {
+        Ok(attempt) => attempt,
+        Err(refused) => return refused,
+    };
     if let Err(response) = verify_credential_session(&app,subject,handle).await { return response; }
     let Ok(seed) = credentials::open(&app.key,&purpose(body.ceremony_id,subject),&pending) else { return unavailable() };
     let now = Utc::now().timestamp();
     match credentials::totp_matches(seed.clone(),&body.code,now) {
-        Ok(true) => {}
+        Ok(true) => attempt.succeeded().await,
         Ok(false) => {
             if record(&app.db,"authenticator_replacement_denied",subject).await.is_err() { return unavailable(); }
             return failure(StatusCode::UNAUTHORIZED,"AUTHENTICATOR_VERIFICATION_FAILED");
@@ -130,7 +124,7 @@ pub async fn cancel(State(app): State<Arc<App>>,headers: HeaderMap,
     if !app.origin_matches(&headers) { return failure(StatusCode::FORBIDDEN,"ACCESS_DENIED"); }
     let Ok(Json(body)) = supplied else { return failure(StatusCode::BAD_REQUEST,"INVALID_REQUEST") };
     let Some(handle) = current_handle(&headers) else { return failure(StatusCode::UNAUTHORIZED,"AUTHENTICATION_REQUIRED") };
-    let Ok(_permit) = app.capacity.try_acquire() else { return unavailable() };
+    let Some(_place) = app.limits.place(STEP).await else { return unavailable() };
     let cancelled = async {
         let mut tx = app.db.begin().await?;
         let account: Option<Uuid> = sqlx::query_scalar(

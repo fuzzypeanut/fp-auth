@@ -2,6 +2,7 @@ mod audit;
 mod authenticator;
 mod credentials;
 mod enrollment;
+mod limits;
 mod passkeys;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -15,8 +16,9 @@ use axum::{
 use axum_server::tls_rustls::RustlsConfig;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
-use credentials::{Factors, reserve};
-use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use credentials::Factors;
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, encode};
+use limits::{Attempt, SIGN_IN, STEP};
 use reqwest::{Certificate, Client, Url};
 use ring::aead::LessSafeKey;
 use serde::Deserialize;
@@ -32,7 +34,7 @@ struct App {
     db: PgPool,
     key: LessSafeKey,
     dummy: String,
-    capacity: tokio::sync::Semaphore,
+    limits: limits::Limits,
     identity: Url,
     browser_origin: String,
     client: Client,
@@ -129,13 +131,40 @@ async fn remember_actor(db: impl sqlx::PgExecutor<'_>, subject: Uuid, session: &
 /// request that Identity does not answer, or that the Gateway gives up, leaves it valid. The session leaves this
 /// service only after the commit, so one code never gives two. Identity may keep a session whose handle nobody
 /// received. A refusal by Identity spends the code.
-async fn sign_in(app: &App, factors: Factors) -> Result<Response> {
+async fn sign_in(app: &App, factors: Factors, attempt: Attempt) -> Result<Response> {
     let Some((mut tx, (subject, ..))) = credentials::accept_factors(&app.db,&app.key,&app.dummy,factors).await?
         else { return Ok(failure(StatusCode::UNAUTHORIZED,"AUTHENTICATION_REQUIRED")) };
-    let session = establish(app,subject).await?;
-    if let Some(session) = &session { remember_actor(&mut *tx,subject,session).await?; }
-    tx.commit().await?;
-    Ok(session.map_or_else(unavailable,session_response))
+    let session = unless_dropped(app,subject,async {
+        let session = establish(app,subject).await?;
+        if let Some(session) = &session { remember_actor(&mut *tx,subject,session).await?; }
+        tx.commit().await?;
+        Ok::<_,anyhow::Error>(session)
+    }).await;
+    attempt.succeeded().await;
+    Ok(session?.map_or_else(unavailable,session_response))
+}
+
+/// Finishes a sign-in whose factors were right. If the caller drops the connection meanwhile, that gets an event of its
+/// own, because the transaction of the sign-in rolls back with everything that it recorded.
+async fn unless_dropped<T>(app: &App, subject: Uuid, finish: impl Future<Output = T>) -> T {
+    struct Dropped(Option<(PgPool, Uuid)>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            let Some((db, subject)) = self.0.take() else { return };
+            tokio::spawn(async move {
+                let recorded = async {
+                    let mut tx = db.begin().await?;
+                    credentials::record(&mut tx,"sign_in_dropped",Some(subject)).await?;
+                    Ok::<_,anyhow::Error>(tx.commit().await?)
+                };
+                if recorded.await.is_err() { eprintln!("fp_auth could not record a dropped sign-in"); }
+            });
+        }
+    }
+    let mut dropped = Dropped(Some((app.db.clone(),subject)));
+    let finished = finish.await;
+    dropped.0 = None;
+    finished
 }
 
 enum PasswordOperation { Login, Recover, RotateRecovery, ReplaceAuthenticator, ChangePassword(String), RemovePasskeys(Option<Uuid>), ManageAdministrator(AdministratorMutation), ResetAuthenticator(ResetCommand), IssueDevice(DeviceIssue) }
@@ -171,22 +200,16 @@ async fn password_flow(app: Arc<App>, peer: SocketAddr, headers: HeaderMap,
             _ => return failure(StatusCode::UNAUTHORIZED,"AUTHENTICATION_REQUIRED"),
         }
     } else { None };
-    let Ok(_permit) = app.capacity.try_acquire() else { return unavailable() };
-    match reserve(&app.db,&body.login,&peer.ip().to_string()).await {
-        Ok(true) => {}
-        Ok(false) => {
-            let mut res = failure(StatusCode::TOO_MANY_REQUESTS,"RATE_LIMITED");
-            res.headers_mut().insert(header::RETRY_AFTER,header::HeaderValue::from_static("60"));
-            return res;
-        }
-        Err(_) => return unavailable(),
-    }
+    let signs_in = matches!(operation, PasswordOperation::Login | PasswordOperation::Recover);
+    let attempt = match app.attempt(&headers,peer,Some(&body.login),if signs_in { SIGN_IN } else { STEP }).await {
+        Ok(attempt) => attempt,
+        Err(refused) => return refused,
+    };
     let factors = Factors { login:body.login,password:body.password,code:body.code,recovery };
-    if matches!(operation, PasswordOperation::Login | PasswordOperation::Recover) {
-        return sign_in(&app,factors).await.unwrap_or_else(|_| unavailable());
-    }
+    if signs_in { return sign_in(&app,factors,attempt).await.unwrap_or_else(|_| unavailable()); }
     match credentials::verify_factors(&app.db,&app.key,&app.dummy,factors).await {
         Ok(Some((subject,previous,generation))) => {
+            attempt.succeeded().await;
             // Identity itself binds administrator commands to the session's exact verified subject.
             if let Some(handle) = handle && !matches!(operation,
                 PasswordOperation::ManageAdministrator(_) | PasswordOperation::ResetAuthenticator(_)) {
@@ -430,12 +453,11 @@ async fn list_passkeys(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInf
     let denied = || failure(StatusCode::UNAUTHORIZED,"AUTHENTICATION_REQUIRED");
     let (Some(handle),None) = (handles.next(),handles.next()) else { return denied(); };
     if !credentials::valid_recovery(handle) { return denied(); }
-    let Ok(_permit) = app.capacity.try_acquire() else { return unavailable(); };
-    match reserve(&app.db,&input.login,&peer.ip().to_string()).await {
-        Ok(true) => {}
-        Ok(false) => return failure(StatusCode::TOO_MANY_REQUESTS,"RATE_LIMITED"),
-        Err(_) => return unavailable(),
-    }
+    // No password or code is checked here, so it does not count for the account.
+    let attempt = match app.attempt(&headers,peer,None,STEP).await {
+        Ok(attempt) => attempt,
+        Err(refused) => return refused,
+    };
     let subject: Result<Option<Uuid>,_> = sqlx::query_scalar("SELECT id FROM local_account WHERE login=$1 AND enabled")
         .bind(input.login).fetch_optional(&app.db).await;
     let subject = match subject {
@@ -444,6 +466,7 @@ async fn list_passkeys(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInf
         Err(_) => return unavailable(),
     };
     if let Err(response) = verify_credential_session(&app,subject,handle).await { return response; }
+    attempt.succeeded().await;
     let keys: Result<Vec<(Uuid,Option<DateTime<Utc>>)>,_> = sqlx::query_as(
         "SELECT management_id,enrolled_at FROM passkey_credential WHERE account_id=$1 ORDER BY enrolled_at NULLS FIRST,management_id")
         .bind(subject).fetch_all(&app.db).await;
@@ -543,7 +566,7 @@ async fn logout(State(app): State<Arc<App>>,headers: HeaderMap) -> Response {
         if !credentials::valid_recovery(handle) {
             return failure(StatusCode::BAD_REQUEST,"INVALID_REQUEST");
         }
-        let Ok(_permit) = app.capacity.try_acquire() else { return unavailable() };
+        let Some(_place) = app.limits.place(STEP).await else { return unavailable() };
         let Ok(proof) = app.proof(&app.workload,"identity:revoke") else { return unavailable() };
         let Ok(url) = app.identity.join("/internal/v1/identity/sessions/revoke") else { return unavailable() };
         let revoked = app.client.post(url).bearer_auth(proof).json(&json!({"handle":handle})).send().await;
@@ -572,7 +595,7 @@ async fn main() -> Result<()> {
     let url = fs::read_to_string(file).context("cannot read database configuration")?;
     let options = PgConnectOptions::from_str(url.trim()).map_err(|_| anyhow::anyhow!("invalid database configuration"))?
         .ssl_mode(PgSslMode::VerifyFull).options([("statement_timeout","2300"),("lock_timeout","1500")]);
-    let db = PgPoolOptions::new().max_connections(8).acquire_timeout(Duration::from_secs(2))
+    let db = PgPoolOptions::new().max_connections(limits::PLACES as u32 + 4).acquire_timeout(Duration::from_secs(2))
         .connect_with(options).await.map_err(|_| anyhow::anyhow!("database connection failed"))?;
     let args: Vec<String> = env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
@@ -591,7 +614,8 @@ async fn main() -> Result<()> {
                 db,
                 key:credentials::key(&env::var("FP_TOTP_KEY_FILE")?)?,
                 dummy:credentials::password_hash(URL_SAFE_NO_PAD.encode(credentials::random::<32>()?))?,
-                capacity:tokio::sync::Semaphore::new(4),
+                limits:limits::Limits::new(env::var("FP_GATEWAY_KEY_FILE").ok()
+                    .map(|path| Ok::<_,anyhow::Error>(DecodingKey::from_ed_pem(&fs::read(path).context("cannot read the Gateway key")?)?)).transpose()?),
                 identity:https_origin(&env::var("FP_IDENTITY_ORIGIN")?)?,
                 browser_origin:origin.origin().ascii_serialization(),
                 client:Client::builder().tls_built_in_root_certs(false).https_only(true).no_proxy()

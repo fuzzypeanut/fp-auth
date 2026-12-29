@@ -9,23 +9,17 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgPool, types::Json as DbJson};
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use uuid::Uuid;
 use webauthn_rs::prelude::*;
 
-use crate::{App, CredentialRequest, credentials::{Factors, verify_factors, reserve}, establish, failure, remember_actor, session_response, unavailable, response};
+use crate::{App, CredentialRequest, credentials::{Factors, verify_factors}, establish, failure, limits::{Attempt, SIGN_IN, STEP}, remember_actor, session_response, unavailable, unless_dropped, response};
 
 const COOKIE: &str = "__Host-fp_passkey";
 
-async fn budget(app: &App, peer: SocketAddr, headers: &HeaderMap, bucket: &str) -> Result<(), Response> {
-    if !app.origin_matches(headers) {
-        return Err(failure(StatusCode::FORBIDDEN,"ACCESS_DENIED"));
-    }
-    match reserve(&app.db,bucket,&peer.ip().to_string()).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(failure(StatusCode::TOO_MANY_REQUESTS,"RATE_LIMITED")),
-        Err(_) => Err(unavailable()),
-    }
+async fn attempt(app: &App, peer: SocketAddr, headers: &HeaderMap, account: Option<&str>, wait: Duration) -> Result<Attempt, Response> {
+    if !app.origin_matches(headers) { return Err(failure(StatusCode::FORBIDDEN,"ACCESS_DENIED")); }
+    app.attempt(headers,peer,account,wait).await
 }
 
 async fn save(db: &PgPool, purpose: &str, account: Option<(Uuid,i64)>, state: Value) -> Result<Uuid> {
@@ -73,8 +67,10 @@ pub async fn begin_enrollment(State(app): State<Arc<App>>,ConnectInfo(peer): Con
     if !credentials_valid(&supplied) {
         return failure(StatusCode::BAD_REQUEST,"INVALID_REQUEST");
     }
-    let Ok(_permit) = app.capacity.try_acquire() else { return unavailable() };
-    if let Err(res) = budget(&app,peer,&headers,&supplied.login).await { return res; }
+    let attempt = match attempt(&app,peer,&headers,Some(&supplied.login),STEP).await {
+        Ok(attempt) => attempt,
+        Err(refused) => return refused,
+    };
     let login = supplied.login.clone();
     let factors = Factors { login:supplied.login,password:supplied.password,code:supplied.code,recovery:false };
     let (subject,generation) = match verify_factors(&app.db,&app.key,&app.dummy,factors).await {
@@ -82,6 +78,7 @@ pub async fn begin_enrollment(State(app): State<Arc<App>>,ConnectInfo(peer): Con
         Ok(None) => return denied(),
         Err(_) => return unavailable(),
     };
+    attempt.succeeded().await;
     let result = async {
         let (options,state) = app.webauthn.start_passkey_registration(subject,&login,&login,None)?;
         let mut options = serde_json::to_value(options)?;
@@ -101,8 +98,12 @@ fn credentials_valid(supplied: &CredentialRequest) -> bool {
 
 pub async fn begin_authentication(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap) -> Response {
-    let Ok(_permit) = app.capacity.try_acquire() else { return unavailable() };
-    if let Err(res) = budget(&app,peer,&headers,"passkey-begin").await { return res; }
+    if !app.origin_matches(&headers) { return failure(StatusCode::FORBIDDEN,"ACCESS_DENIED"); }
+    // A ceremony cannot fail before its end, so it stays counted.
+    let _attempt = match app.ceremony(&headers,peer,SIGN_IN).await {
+        Ok(attempt) => attempt,
+        Err(refused) => return refused,
+    };
     let result = async {
         let (options,state) = app.webauthn.start_discoverable_authentication()?;
         let options = serde_json::to_value(options)?;
@@ -122,8 +123,10 @@ pub struct Complete {
 pub async fn finish_enrollment(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,supplied: Result<Json<Complete>,JsonRejection>) -> Response {
     let Ok(Json(body)) = supplied else { return failure(StatusCode::BAD_REQUEST,"INVALID_REQUEST") };
-    let Ok(_permit) = app.capacity.try_acquire() else { return unavailable() };
-    if let Err(res) = budget(&app,peer,&headers,"passkey-enroll-finish").await { return res; }
+    let attempt = match attempt(&app,peer,&headers,None,STEP).await {
+        Ok(attempt) => attempt,
+        Err(refused) => return refused,
+    };
     if !cookie_matches(&headers,body.challenge_id) { return denied(); }
     let (subject,state,generation) = match consume(&app.db,body.challenge_id,"enroll").await {
         Ok(Some((Some(subject),state,Some(generation)))) => (subject,state,generation),
@@ -141,6 +144,7 @@ pub async fn finish_enrollment(State(app): State<Arc<App>>,ConnectInfo(peer): Co
         SELECT $1,id,$3 FROM active ON CONFLICT DO NOTHING")
         .bind(id).bind(subject).bind(DbJson(&key)).bind(generation).execute(&app.db).await {
         Ok(outcome) if outcome.rows_affected() == 1 => {
+            attempt.succeeded().await;
             let mut res = response(StatusCode::OK,json!({"status":"enrolled"}));
             clear_cookie(&mut res);
             res
@@ -175,15 +179,20 @@ async fn verify(app: &App, body: Complete) -> Result<Option<Uuid>> {
 pub async fn finish_authentication(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,supplied: Result<Json<Complete>,JsonRejection>) -> Response {
     let Ok(Json(body)) = supplied else { return failure(StatusCode::BAD_REQUEST,"INVALID_REQUEST") };
-    let Ok(_permit) = app.capacity.try_acquire() else { return unavailable() };
-    if let Err(res) = budget(&app,peer,&headers,"passkey-finish").await { return res; }
+    let attempt = match attempt(&app,peer,&headers,None,SIGN_IN).await {
+        Ok(attempt) => attempt,
+        Err(refused) => return refused,
+    };
     if !cookie_matches(&headers,body.challenge_id) { return denied(); }
     match verify(&app,body).await {
         Ok(Some(subject)) => {
-            let mut res = match establish(&app,subject).await {
-                Ok(Some(session)) if remember_actor(&app.db,subject,&session).await.is_ok() => session_response(session),
-                _ => unavailable(),
-            };
+            attempt.succeeded().await;
+            let mut res = unless_dropped(&app,subject,async {
+                match establish(&app,subject).await {
+                    Ok(Some(session)) if remember_actor(&app.db,subject,&session).await.is_ok() => session_response(session),
+                    _ => unavailable(),
+                }
+            }).await;
             clear_cookie(&mut res);
             res
         }

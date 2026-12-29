@@ -214,7 +214,46 @@ def verify_authenticator_replacement(request, local_account, database):
           "every prior recovery code, accepts the new seed and single-use codes, and records metadata-only events")
 
 
-def verify_interrupted_sign_in(request, local_account, identity, database):
+def verify_limits(request, local_account, gateway):
+    """Failed attempts are limited for each address that the Gateway states and for each account; successful ones are not."""
+    known, guessed, mistyped = local_account("limit-known", 12), local_account("limit-guessed", 2), local_account("limit-mistyped", 2)
+
+    def attempt(login, code, address, *, password=None, key=gateway, kind="fp-client-address+jwt"):
+        proof = jwt(key, {"iss":"fixture-gateway","sub":"fixture-gateway","aud":"fp.auth","scope":"auth:client-address",
+                          "address":address,"exp":int(time.time())+4}, kind)
+        return request(AUTH+"/recover", {"login":login,"password":password or token(),"code":code},
+                       headers={"X-FP-Client-Address":proof})
+
+    def right(account, number, address):
+        return attempt(account["login"], account["codes"][number], address, password=account["password"])[0]
+
+    # Every count below falls into one minute.
+    if time.time() % 60 > 25:
+        time.sleep(60 - time.time() % 60 + .1)
+    minute = time.time() // 60
+    # More successes than an account may have failures, from one address.
+    assert [right(known, number, "192.0.2.1") for number in range(10)] == [200] * 10
+    replies = [attempt(guessed["login"], token(), f"192.0.2.{10 + number}") for number in range(9)]
+    assert [reply[0] for reply in replies] == [401] * 8 + [429], replies
+    assert replies[-1][1]["Retry-After"] == "60"
+    unknown = [attempt(f"unknown-{guessed['login']}", token(), f"192.0.2.{30 + number}")[0] for number in range(9)]
+    assert unknown == [401] * 8 + [429], "an unknown account is limited like a real one"
+    # One IPv6 client has a whole /64. Each attempt names another account.
+    client = [attempt(f"n{number}-{guessed['login']}", token(), f"2001:db8:0:1::{number:x}")[0] for number in range(61)]
+    assert client == [401] * 60 + [429], client
+    assert right(mistyped, 0, "2001:db8:0:1::ffff") == 429
+    assert right(mistyped, 0, "2001:db8:0:2::1") == 200, "another client, and an attempt that was refused did not spend the code"
+    # Without the Gateway's proof the address is that of the connection, whatever the request says.
+    other = Ed25519PrivateKey.generate()
+    assert right(known, 10, "2001:db8:0:1::1") == 429
+    assert attempt(known["login"], known["codes"][10], "2001:db8:0:1::1", password=known["password"], key=other)[0] == 200
+    assert attempt(known["login"], known["codes"][11], "2001:db8:0:1::1", password=known["password"], kind="JWT")[0] == 200
+    assert time.time() // 60 == minute, "the counts did not fall into one minute"
+    print("PASS failed attempts are limited to 60 for a client address (an IPv6 /64) and 8 for an account over all addresses; "
+          "successful ones do not count, and only the Gateway states an address")
+
+
+def verify_interrupted_sign_in(request, local_account, identity, database, records):
     """A code is spent in one transaction with its session. SIGSTOP makes Identity accept a request and not answer."""
     import psycopg
     from concurrent.futures import ThreadPoolExecutor
@@ -248,6 +287,13 @@ def verify_interrupted_sign_in(request, local_account, identity, database):
     assert request(AUTH+"/login", login)[0] == 401
     # The caller gives up first, as the Gateway does at its own limit.
     recovery = factors(account["codes"][0])
+
+    def dropped():
+        with psycopg.connect(records, autocommit=True) as db:
+            return db.execute("SELECT count(*) FROM credential_event WHERE account_id=%s AND action='sign_in_dropped'",
+                              (account["subject"],)).fetchone()[0]
+
+    assert dropped() == 0
     with silent():
         try:
             request(AUTH+"/recover", recovery, timeout=1)
@@ -256,13 +302,19 @@ def verify_interrupted_sign_in(request, local_account, identity, database):
             pass
         except URLError as failure:
             assert isinstance(failure.reason, TimeoutError), failure
+        for _ in range(20):
+            if dropped():
+                break
+            time.sleep(.1)
+    assert dropped() == 1, "a caller that leaves after correct factors is recorded"
     status, headers, payload = request(AUTH+"/recover", recovery)
     assert status == 200 and payload["actorId"] == account["actor"], (status, payload)
     established = sessions()
     assert request(AUTH+"/recover", recovery)[0] == 401
     assert sessions() == established
+    assert dropped() == 1
     print("PASS a sign-in that Identity does not answer, or whose caller gives up, leaves the verification or recovery "
-          "code valid; the code then gives exactly one session, also to two requests at once")
+          "code valid; the code then gives exactly one session, also to two requests at once; the lost caller is recorded")
 
 
 def verify_account_recovery(request, admin, local_account, folder, provider, databases):
@@ -339,11 +391,11 @@ def verify_account_recovery(request, admin, local_account, folder, provider, dat
           "and restores the same canonical administrator")
 
 
-def jwt(signer, claims):
+def jwt(signer, claims, kind="JWT"):
     """A compact EdDSA JWT signed by a fixture workload key (no key ID: the trust entry's single key)."""
     def part(value):
         return urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).rstrip(b"=").decode()
-    message = part({"alg":"EdDSA","typ":"JWT"}) + "." + part(claims)
+    message = part({"alg":"EdDSA","typ":kind}) + "." + part(claims)
     return message + "." + urlsafe_b64encode(signer.sign(message.encode())).rstrip(b"=").decode()
 
 
@@ -674,7 +726,10 @@ def main():
             FP_WORKLOAD_TRUST_FILE=str(trust),FP_IDENTITY_LISTEN="127.0.0.1:8444",
             FP_PROOF_PRIVATE_KEY_FILE=str(private),FP_IDENTITY_ORIGIN=IDENTITY,
             FP_IDENTITY_CA_FILE=CERT,FP_BROWSER_ORIGIN=ORIGIN,FP_PROOF_ISSUER=workload,
-            FP_PROVIDER_ID=provider,FP_LOCAL_ISSUER=issuer)
+            FP_PROVIDER_ID=provider,FP_LOCAL_ISSUER=issuer,
+            FP_GATEWAY_KEY_FILE=str(folder/("shell.pub" if browser else "client-address.pub")))
+        (folder/"client-address.pub").write_bytes(
+            fixture["gateway_key"].public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo))
         if browser and any(os.environ.get(mode) == "1" for mode in ("FP_TEST_ADMIN_K3S", "FP_TEST_WORKSPACE_K3S")):
             base_env.update(FP_IDENTITY_LISTEN="0.0.0.0:8444", FP_AUTH_LISTEN="0.0.0.0:8443")
         if browser:
@@ -771,7 +826,9 @@ def main():
             account["actor"] = admin("identity","operator","fixture","create-user",name)
             admin("identity","operator","fixture","link",provider,account["subject"],account["actor"])
             return account
-        verify_interrupted_sign_in(request, local_account, processes["identity"], (folder/"identity-migration").read_text())
+        verify_interrupted_sign_in(request, local_account, processes["identity"],
+            *((folder/f"{component}-migration").read_text() for component in ("identity","fp_auth")))
+        verify_limits(request, local_account, fixture["gateway_key"])
         if os.environ.get("FP_TEST_REPLACE_AUTHENTICATOR") == "1":
             verify_authenticator_replacement(request, local_account, (folder/"fp_auth-migration").read_text())
         if os.environ.get("FP_TEST_ACCOUNT_RECOVERY") == "1":

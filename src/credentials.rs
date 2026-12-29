@@ -75,25 +75,6 @@ pub(crate) async fn record(tx: &mut Transaction<'_, Postgres>, action: &str, acc
     Ok(())
 }
 
-pub async fn reserve(db: &PgPool, login: &str, peer: &str) -> Result<bool> {
-    let mut tx = db.begin().await?;
-    let budget_window = Utc::now().timestamp().div_euclid(60);
-    let mut allowed = true;
-    for (principal, limit) in [("global".to_owned(), 300), (format!("peer:{peer}"), 60), (format!("login:{login}"), 8)] {
-        let digest = Sha256::digest(principal.as_bytes());
-        let attempts: i32 = sqlx::query_scalar("INSERT INTO auth_budget (principal,budget_window,attempts)
-            VALUES ($1,$2,1) ON CONFLICT (principal,budget_window)
-            DO UPDATE SET attempts=least(auth_budget.attempts,300)+1 RETURNING attempts")
-            .bind(digest.as_slice()).bind(budget_window).fetch_one(&mut *tx).await?;
-        if attempts > limit {
-            allowed = false;
-            break;
-        }
-    }
-    tx.commit().await?;
-    Ok(allowed)
-}
-
 pub struct Factors {
     pub login: String,
     pub password: String,

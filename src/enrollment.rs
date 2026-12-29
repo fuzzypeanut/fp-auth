@@ -31,14 +31,10 @@ struct EnrollmentSubject {
     subject: Uuid,
 }
 
-async fn authorize(app: &App, headers: &HeaderMap, peer: SocketAddr, token: &str) -> Result<(),Response> {
+async fn authorize(app: &App, headers: &HeaderMap, peer: SocketAddr, token: &str) -> Result<Attempt,Response> {
     if !app.origin_matches(headers) { return Err(failure(StatusCode::FORBIDDEN,"ACCESS_DENIED")); }
     if !credentials::valid_recovery(token) { return Err(failure(StatusCode::BAD_REQUEST,"INVALID_REQUEST")); }
-    match reserve(&app.db, "local-enrollment", &peer.ip().to_string()).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(failure(StatusCode::TOO_MANY_REQUESTS,"RATE_LIMITED")),
-        Err(_) => Err(unavailable()),
-    }
+    app.attempt(headers,peer,None,STEP).await
 }
 
 async fn invitation(app: &App, token: &str, subject: Option<Uuid>) -> Result<Uuid,Response> {
@@ -56,13 +52,16 @@ async fn invitation(app: &App, token: &str, subject: Option<Uuid>) -> Result<Uui
 
 pub async fn setup(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<SocketAddr>,headers: HeaderMap,
     supplied: Result<Json<Setup>,JsonRejection>) -> Response {
-    let Ok(_permit) = app.capacity.try_acquire() else { return unavailable() };
     let Ok(Json(body)) = supplied else { return failure(StatusCode::BAD_REQUEST,"INVALID_REQUEST") };
-    if let Err(response) = authorize(&app,&headers,peer,&body.token).await { return response; }
+    let attempt = match authorize(&app,&headers,peer,&body.token).await {
+        Ok(attempt) => attempt,
+        Err(refused) => return refused,
+    };
     let subject = match invitation(&app,&body.token,None).await {
         Ok(subject) => subject,
         Err(response) => return response,
     };
+    attempt.succeeded().await;
     match sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM local_account WHERE id=$1)")
         .bind(subject).fetch_one(&app.db).await
     {
@@ -90,9 +89,11 @@ pub async fn setup(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<So
 
 pub async fn finish(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<SocketAddr>,headers: HeaderMap,
     supplied: Result<Json<Finish>,JsonRejection>) -> Response {
-    let Ok(_permit) = app.capacity.try_acquire() else { return unavailable() };
     let Ok(Json(body)) = supplied else { return failure(StatusCode::BAD_REQUEST,"INVALID_REQUEST") };
-    if let Err(response) = authorize(&app,&headers,peer,&body.token).await { return response; }
+    let attempt = match authorize(&app,&headers,peer,&body.token).await {
+        Ok(attempt) => attempt,
+        Err(refused) => return refused,
+    };
     let invalid = || failure(StatusCode::BAD_REQUEST,"INVALID_REQUEST");
     if !credentials::valid_login(&body.login) || !(15..=512).contains(&body.password.len())
         || body.code.len()!=6 || !body.code.bytes().all(|byte| byte.is_ascii_digit())
@@ -114,6 +115,7 @@ pub async fn finish(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<S
         Ok(subject) => subject,
         Err(response) => return response,
     };
+    attempt.succeeded().await;
     let Ok(Ok(hash)) = tokio::task::spawn_blocking(move || credentials::password_hash(body.password)).await
         else { return unavailable() };
     let Ok(mut tx) = app.db.begin().await else { return unavailable() };

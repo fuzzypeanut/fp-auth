@@ -25,9 +25,19 @@ In the separate operator boundary run `fp-auth operator bootstrap LOGIN PASSWORD
 
 Login and recovery enforce the configured origin and return a host-only Secure HttpOnly session cookie. Enrollment requires fresh credentials and a one-use, three-minute server-held ceremony bound to an HttpOnly cookie. Assertions require user verification and the configured RP/origin. The verification fixture uses a software authenticator. Browser/device compatibility and real deployment remains an integration gate.
 
+## Limits of failed attempts
+
+fp_auth counts failed attempts for each minute: 60 for one client address and 8 for one account over all addresses. An IPv6 address counts as its /64 network. An attempt is counted before it is checked and given back when the factors were right, so successful sign-ins use up neither limit. Passkey sign-ins and enrollment invitations name no account, so they count for the address only. An address can begin 600 passkey sign-ins in a minute. Above a limit the answer is `429` with `Retry-After: 60`. Unknown sign-in names are counted like real ones.
+
+The Gateway states the client's address in a proof that it signs with its session key, and replaces whatever the client sent. Mount the Gateway's public key and name it in `FP_GATEWAY_KEY_FILE`. The proof has a type, audience and scope of its own, so fp_auth accepts no other proof of the Gateway here. Without the key or a valid proof, fp_auth counts the address of the connection. Behind a Gateway, all clients then share one limit. Apply migration 0011 first.
+
+While the 8 failed attempts of a minute for an account are used up, nobody can sign in to it, its owner included. This ends with the minute.
+
+Eight requests run at once, because each password hash needs 19 MiB. Up to 256 more wait for a place: a sign-in for at most six seconds, every other request for one. After that the answer is `503`.
+
 ## Single use of codes
 
-Signing in spends the verification code or recovery code in one transaction with the creation of the session at Identity. If Identity does not answer, or the caller gives up, the code stays valid. If Identity refuses the account, the code is spent. The session leaves fp_auth only after the commit, so one code never gives two sessions. A session that Identity created for a lost request expires unused: its handle was never sent. If the answer is lost after the commit, the code is spent and a new one is needed.
+Signing in spends the verification code or recovery code in one transaction with the creation of the session at Identity. If Identity does not answer, or the caller gives up, the code stays valid. If Identity refuses the account, the code is spent. The session leaves fp_auth only after the commit, so one code never gives two sessions. A session that Identity created for a lost request expires unused: its handle was never sent. If the answer is lost after the commit, the code is spent and a new one is needed. When a caller drops the connection after its factors were right and before the answer, `credential_event` records `sign_in_dropped` for the account.
 
 Known limit: every other step that asks for a code spends it before its own work. These are a password change, new recovery codes, an authenticator replacement, a device password, passkey enrollment and removal, and the administrator changes that ask for a code. If such a step fails or its answer is lost, wait for a new verification code before you try again. If you used a recovery code to replace the authenticator, use another one.
 
