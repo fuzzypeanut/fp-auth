@@ -474,6 +474,11 @@ def verify_interrupted_sign_in(request, local_account, identity, database, recor
     assert request(AUTH+"/recover", recovery)[0] == 401
     assert sessions() == established
     assert dropped() == 1
+    # The list of passkeys asks Identity whether the account exists or not, so neither answer comes sooner.
+    with silent():
+        for login in (account["login"], "nobody"):
+            assert request(AUTH+"/passkeys/list", {"login":login}, cookie="__Host-fp_session="+token())[0] == 503, login
+    assert request(AUTH+"/passkeys/list", {"login":"nobody"}, cookie="__Host-fp_session="+token())[0] == 401
     print("PASS a sign-in that Identity does not answer, or whose caller gives up, leaves the verification or recovery "
           "code valid; the code then gives exactly one session, also to two requests at once; the lost caller is recorded")
 

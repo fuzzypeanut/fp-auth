@@ -2,11 +2,11 @@
 use anyhow::Result;
 use axum::{http::{HeaderMap, HeaderValue, StatusCode, header}, response::Response};
 use chrono::Utc;
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, errors::ErrorKind};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use std::{collections::HashMap, net::{IpAddr, Ipv6Addr, SocketAddr}, sync::{Arc, Mutex, PoisonError}, time::Duration};
+use std::{collections::HashMap, net::{IpAddr, Ipv6Addr, SocketAddr}, sync::{Arc, Mutex, PoisonError, atomic::{AtomicI64, Ordering}}, time::Duration};
 use tokio::{sync::{OwnedSemaphorePermit, Semaphore}, time::{Instant, timeout_at}};
 use data_encoding::HEXLOWER;
 use crate::{App, browsers, credentials, failure, unavailable};
@@ -36,6 +36,8 @@ pub struct Limits {
     places: Arc<Semaphore>,
     lines: Arc<Mutex<Lines>>,
     gateway: Option<DecodingKey>,
+    /// The minute in which the log last said that the Gateway's proofs are out of time.
+    reported: AtomicI64,
 }
 
 /// The requests in hand of all client lines, and of each one with the turns that it may have at once.
@@ -89,7 +91,7 @@ fn network(address: IpAddr, bits: u32) -> IpAddr {
 impl Limits {
     /// GATEWAY is the public key of the Gateway before this service. Without one, a client is the peer address.
     pub fn new(gateway: Option<DecodingKey>) -> Self {
-        Self { places: Arc::new(Semaphore::new(PLACES)), lines: Arc::default(), gateway }
+        Self { places: Arc::new(Semaphore::new(PLACES)), lines: Arc::default(), gateway, reported: AtomicI64::new(0) }
     }
 
     /// Waits for the turn of the client's line, and at most until WAIT is over for its place too.
@@ -124,9 +126,21 @@ impl Limits {
         rules.set_audience(&["fp.auth"]);
         rules.set_required_spec_claims(&["aud", "exp"]);
         rules.leeway = 5;
-        let claims = decode::<ClientAddress>(proof, self.gateway.as_ref()?, &rules).ok()?.claims;
+        let claims = match decode::<ClientAddress>(proof, self.gateway.as_ref()?, &rules) {
+            Ok(proof) => proof.claims,
+            Err(error) => {
+                // The signature was right, so this is the Gateway and not a client.
+                if matches!(error.kind(), ErrorKind::ExpiredSignature) && self.first_in(window()) {
+                    eprintln!("fp_auth ignores the client addresses of the Gateway, because its proofs have expired: compare the clocks of both. Until then all clients share one limit");
+                }
+                return None;
+            }
+        };
         (claims.scope == "auth:client-address").then_some(claims.address)
     }
+
+    /// Whether this is the first report in that minute.
+    fn first_in(&self, minute: i64) -> bool { self.reported.swap(minute, Ordering::Relaxed) != minute }
 
     /// The address that the Gateway states, or that of the caller itself.
     fn client(&self, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
@@ -285,6 +299,12 @@ mod tests {
         ] {
             assert_eq!(client(&refused), "10.0.0.2");
         }
+        // Only an expired proof of the Gateway itself was reported, and once in a minute.
+        let reported = limits.reported.load(Ordering::Relaxed);
+        assert!(reported != 0 && !limits.first_in(reported) && limits.first_in(reported + 1));
+        let strangers = Limits::new(Some(DecodingKey::from_ed_der(public.public_key().as_ref())));
+        strangers.stated(&proof(other, PROOF_TYPE, json!({"exp":Utc::now().timestamp()-10})));
+        assert_eq!(strangers.reported.load(Ordering::Relaxed), 0);
         let mut twice = proof(gateway, PROOF_TYPE, json!({}));
         twice.append(PROOF_HEADER, twice[PROOF_HEADER].clone());
         assert_eq!(client(&twice), "10.0.0.2");

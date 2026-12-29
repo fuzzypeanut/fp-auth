@@ -474,11 +474,8 @@ async fn list_passkeys(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInf
     };
     let subject: Result<Option<Uuid>,_> = sqlx::query_scalar("SELECT id FROM local_account WHERE login=$1 AND enabled")
         .bind(input.login).fetch_optional(&app.db).await;
-    let subject = match subject {
-        Ok(Some(subject)) => subject,
-        Ok(None) => return denied(),
-        Err(_) => return unavailable(),
-    };
+    // Identity is asked about an unknown account too, so that both answers need the same work.
+    let Ok(subject) = subject.map(|subject| subject.unwrap_or_else(Uuid::new_v4)) else { return unavailable() };
     if let Err(response) = verify_credential_session(&app,subject,handle).await { return response; }
     attempt.succeeded().await;
     let keys: Result<Vec<(Uuid,Option<DateTime<Utc>>)>,_> = sqlx::query_as(

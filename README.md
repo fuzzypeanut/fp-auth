@@ -29,7 +29,7 @@ Login and recovery enforce the configured origin and return a host-only Secure H
 
 fp_auth counts failed attempts for each minute: 60 for one client address and 8 for one account over all addresses. An IPv6 address counts as its /64 network. An attempt is counted before it is checked and given back when the factors were right, so successful sign-ins use up neither limit. Passkey sign-ins and enrollment invitations name no account, so they count for the address only. An address can begin 600 passkey sign-ins in a minute. Above a limit the answer is `429` with `Retry-After: 60`. Unknown sign-in names are counted like real ones.
 
-The Gateway states the client's address in a proof that it signs with its session key, and replaces whatever the client sent. Mount the Gateway's public key and name it in `FP_GATEWAY_KEY_FILE`. The proof has a type, audience and scope of its own, so fp_auth accepts no other proof of the Gateway here. Without the key or a valid proof, fp_auth counts the address of the connection. Behind a Gateway, all clients then share one limit. Apply migration 0011 first.
+The Gateway states the client's address in a proof that it signs with its session key, and replaces whatever the client sent. Mount the Gateway's public key and name it in `FP_GATEWAY_KEY_FILE`. The proof has a type, audience and scope of its own, so fp_auth accepts no other proof of the Gateway here. Without the key or a valid proof, fp_auth counts the address of the connection. Behind a Gateway, all clients then share one limit. A proof is valid for a few seconds, so keep the clocks of both in step. If the proofs of the Gateway arrive expired, the log says so once in a minute. Apply migration 0011 first.
 
 ### Known browsers
 
