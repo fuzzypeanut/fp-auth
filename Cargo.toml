@@ -27,5 +27,9 @@ sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-toki
 tokio = { version = "=1.50.0", features = ["macros", "rt-multi-thread", "signal", "time"] }
 uuid = { version = "=1.21.0", features = ["serde", "v4"] }
 
+# sqlx-core 0.8.6 with two corrections for TLS connections from 0.9.1; see third-party/README.md in the platform.
+[patch.crates-io]
+sqlx-core = { git = "https://github.com/fuzzypeanut/fuzzypeanut", rev = "bae858275b6a4452104481158291e9ec7065533c" }
+
 [profile.release]
 strip = true
