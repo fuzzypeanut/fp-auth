@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import ssl
@@ -14,6 +15,7 @@ import subprocess
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -214,7 +216,234 @@ def verify_authenticator_replacement(request, local_account, database):
           "every prior recovery code, accepts the new seed and single-use codes, and records metadata-only events")
 
 
-def verify_interrupted_sign_in(request, local_account, identity, database):
+def verify_heads(ctx):
+    """A connection holds at most 32 KiB of an unfinished request head."""
+    import socket
+
+    def reply(head):
+        with socket.create_connection(("localhost", 8443), timeout=10) as plain, \
+                ctx.wrap_socket(plain, server_hostname="localhost") as client:
+            try:
+                client.sendall(b"GET /health/live HTTP/1.1\r\nHost: localhost\r\nX-Filler: " + head)
+                return client.recv(64)
+            except ConnectionError:
+                return b""
+
+    offer = ssl.create_default_context(cafile=CERT)
+    offer.set_alpn_protocols(["h2", "http/1.1"])
+    with socket.create_connection(("localhost", 8443), timeout=10) as plain, \
+            offer.wrap_socket(plain, server_hostname="localhost") as client:
+        assert client.selected_alpn_protocol() == "http/1.1", client.selected_alpn_protocol()
+
+    assert reply(b"a" * 16000 + b"\r\n\r\n").startswith(b"HTTP/1.1 200")
+    try:
+        answer = reply(b"a" * 64000)
+    except TimeoutError:
+        raise AssertionError("fp_auth waits for more than 32 KiB of a head") from None
+    assert not answer or answer.startswith(b"HTTP/1.1 431"), answer
+    print("PASS a request head of 16 KiB is accepted, and an unfinished one above 32 KiB is refused")
+
+
+def verify_limits(request, local_account, gateway):
+    """Failed attempts are limited for each address that the Gateway states and for each account; successful ones are not."""
+    known, guessed, mistyped = local_account("limit-known", 12), local_account("limit-guessed", 2), local_account("limit-mistyped", 2)
+
+    def attempt(login, code, address, *, password=None, key=gateway, kind="fp-client-address+jwt"):
+        proof = jwt(key, {"iss":"fixture-gateway","sub":"fixture-gateway","aud":"fp.auth","scope":"auth:client-address",
+                          "address":address,"exp":int(time.time())+4}, kind)
+        return request(AUTH+"/recover", {"login":login,"password":password or token(),"code":code},
+                       headers={"X-FP-Client-Address":proof})
+
+    def right(account, number, address):
+        return attempt(account["login"], account["codes"][number], address, password=account["password"])[0]
+
+    # Every count below falls into one minute.
+    if time.time() % 60 > 25:
+        time.sleep(60 - time.time() % 60 + .1)
+    minute = time.time() // 60
+    # More successes than an account may have failures, from one address.
+    assert [right(known, number, "192.0.2.1") for number in range(10)] == [200] * 10
+    replies = [attempt(guessed["login"], token(), f"192.0.2.{10 + number}") for number in range(9)]
+    assert [reply[0] for reply in replies] == [401] * 8 + [429], replies
+    assert replies[-1][1]["Retry-After"] == "60"
+    unknown = [attempt(f"unknown-{guessed['login']}", token(), f"192.0.2.{30 + number}")[0] for number in range(9)]
+    assert unknown == [401] * 8 + [429], "an unknown account is limited like a real one"
+    # One IPv6 client has a whole /64. Each attempt names another account.
+    client = [attempt(f"n{number}-{guessed['login']}", token(), f"2001:db8:0:1::{number:x}")[0] for number in range(61)]
+    assert client == [401] * 60 + [429], client
+    assert right(mistyped, 0, "2001:db8:0:1::ffff") == 429
+    assert right(mistyped, 0, "2001:db8:0:2::1") == 200, "another client, and an attempt that was refused did not spend the code"
+    # Without the Gateway's proof the address is that of the connection, whatever the request says.
+    other = Ed25519PrivateKey.generate()
+    assert right(known, 10, "2001:db8:0:1::1") == 429
+    assert attempt(known["login"], known["codes"][10], "2001:db8:0:1::1", password=known["password"], key=other)[0] == 200
+    assert attempt(known["login"], known["codes"][11], "2001:db8:0:1::1", password=known["password"], kind="JWT")[0] == 200
+    assert time.time() // 60 == minute, "the counts did not fall into one minute"
+    print("PASS failed attempts are limited to 60 for a client address (an IPv6 /64) and 8 for an account over all addresses; "
+          "successful ones do not count, and only the Gateway states an address")
+
+
+def verify_places(request, local_account, gateway, service, ctx, database):
+    """One client can neither take every place nor free one before its password hash has ended."""
+    import psycopg
+    from concurrent.futures import ThreadPoolExecutor
+    from http.client import HTTPException, HTTPSConnection
+    from threading import Event
+    member = local_account("places", 8)
+
+    def proof(address):
+        return {"X-FP-Client-Address":jwt(gateway, {"iss":"fixture-gateway","sub":"fixture-gateway","aud":"fp.auth",
+            "scope":"auth:client-address","address":address,"exp":int(time.time())+30}, "fp-client-address+jwt")}
+
+    def right(address):
+        began = time.monotonic()
+        status = request(AUTH+"/recover", {"login":member["login"],"password":member["password"],"code":member["codes"].pop()},
+                         headers=proof(address), timeout=10)[0]
+        return status, f"{time.monotonic() - began:.1f} s"
+
+    # One processor, as in an installation. Password hashes then take long enough to run beside each other.
+    everywhere = os.sched_getaffinity(service.pid)
+
+    def run_on(processors):
+        for thread in os.listdir(f"/proc/{service.pid}/task"):
+            os.sched_setaffinity(int(thread), processors)
+
+    run_on({min(everywhere)})
+    # Clients that leave while their password is checked. Each is a line of its own.
+    status = Path(f"/proc/{service.pid}/status")
+    Path(f"/proc/{service.pid}/clear_refs").write_text("5")
+
+    def leave(number):
+        try:
+            request(AUTH+"/recover", {"login":f"left-{number}","password":token(),"code":token()},
+                    headers=proof(f"198.51.{number // 250}.{number % 250}"), timeout=.05 + number % 8 * .05)
+        except (TimeoutError, URLError):
+            pass
+
+    with ThreadPoolExecutor(60) as pool:
+        list(pool.map(leave, range(400)))
+    assert right("192.0.2.200")[0] == 200
+    most = int(re.search(r"VmHWM:\s+(\d+) kB", status.read_text())[1]) // 1024
+    print(f"MEASURE fp_auth memory at most {most} MiB while callers leave")
+    assert most < 200, f"{most} MiB: more hashes than places ran at once"
+
+    time.sleep(1.5)
+    with psycopg.connect(database, autocommit=True) as db:
+        left = db.execute("SELECT count(*) FROM pg_stat_activity WHERE usename=current_user AND state LIKE 'idle in transaction%'"
+                          " AND state_change<clock_timestamp()-interval '1 second'").fetchone()[0]
+    assert left == 0, f"callers that left keep {left} transactions open"
+
+    # One client signs out all the time on many connections. Another one signs in meanwhile.
+    done = Event()
+
+    def sign_out(_):
+        replies = 0
+        while not done.is_set():
+            try:
+                connection = HTTPSConnection("localhost", 8443, context=ctx, timeout=10)
+                while not done.is_set():
+                    connection.request("POST", "/api/v1/auth/local/logout", "{}", {"Origin":ORIGIN,
+                        "Content-Type":"application/json", "Cookie":"__Host-fp_session="+token(), **header})
+                    connection.getresponse().read()
+                    replies += 1
+            except (OSError, HTTPException):
+                continue
+        return replies
+
+    header = proof("192.0.2.201")
+    with ThreadPoolExecutor(400) as pool:
+        busy = [pool.submit(sign_out, number) for number in range(400)]
+        try:
+            time.sleep(2)
+            replies = [right(f"192.0.2.{210 + number}") for number in range(6)]
+        finally:
+            done.set()
+        assert sum(reply.result() for reply in busy) > 400
+    assert [reply[0] for reply in replies] == [200] * 6, replies
+    run_on(everywhere)
+    print("PASS callers that leave during a password hash keep their place until it ends, and one client that signs out on "
+          "many connections does not keep others from signing in")
+
+
+def verify_known_browsers(request, admin, local_account, gateway, database):
+    """A browser on which an account has signed in has its own limit, so others cannot keep the owner out."""
+    import psycopg
+    owner, partner = local_account("browser-owner", 12), local_account("browser-partner", 4)
+    addresses = iter(range(1, 65536))
+
+    def attempt(account, code, browser=None, password=None):
+        proof = jwt(gateway, {"iss":"fixture-gateway","sub":"fixture-gateway","aud":"fp.auth","scope":"auth:client-address",
+                              "address":f"2001:db8:1:{next(addresses):x}::1","exp":int(time.time())+4}, "fp-client-address+jwt")
+        status, headers, _ = request(AUTH+"/recover", {"login":account["login"],"password":password or account["password"],
+            "code":code}, cookie=browser, headers={"X-FP-Client-Address":proof})
+        cookies = headers.get_all("Set-Cookie") or []
+        return status, next((cookie for cookie in cookies if cookie.startswith("__Host-fp_browser=")), None), cookies
+
+    def right(account, browser=None):
+        status, cookie, cookies = attempt(account, account["codes"].pop(), browser)
+        assert (cookie is not None) == (status == 200), (status, cookies)
+        return status, cookie and cookie.split(";",1)[0], cookie, cookies
+
+    def guess(account):
+        while (reply := attempt(account, token(), password=token()))[0] != 429:
+            assert reply[0] == 401 and not reply[2], reply
+
+    def rows(account):
+        with psycopg.connect(database, autocommit=True) as db:
+            return db.execute("SELECT count(*) FROM known_browser WHERE account_id=%s", (account["subject"],)).fetchone()[0]
+
+    def minute():
+        time.sleep(60 - time.time() % 60 + .1)
+
+    minute()
+    _, first, attributes, cookies = right(owner)
+    assert all(flag in attributes for flag in ("Path=/","HttpOnly","Secure","SameSite=Strict","Max-Age=7776000")), attributes
+    session = next(cookie for cookie in cookies if cookie.startswith("__Host-fp_session=")).split(";",1)[0]
+    status, headers, _ = request(AUTH+"/logout", {}, cookie=f"{session}; {first}")
+    assert status == 200 and "fp_browser" not in "".join(headers.get_all("Set-Cookie") or []), "signing out keeps the browser known"
+    guess(owner)
+    assert right(owner)[0] == 429, "a browser that the account does not know"
+    assert right(owner, "__Host-fp_browser=" + token())[0] == 429
+    status, second, *_ = right(owner, first)
+    assert status == 200 and second != first, "the known browser signs in, and gets a new token"
+    assert right(owner, first)[0] == 429, "the old token is spent"
+    guess(partner)
+    assert right(partner, second)[0] == 429, "a browser that knows one account is a stranger to another"
+    # The known browser may guess no more often than anybody else.
+    replies = [attempt(owner, token(), second, token())[0] for _ in range(9)]
+    assert replies == [401] * 8 + [429], replies
+    minute()
+    status, both, *_ = right(partner, second)
+    assert status == 200 and rows(owner) == rows(partner) == 1
+    guess(owner)
+    status, both, *_ = right(owner, both)
+    assert status == 200, "two accounts share a browser"
+    guess(partner)
+    assert right(partner, both)[0] == 200
+    # A row belongs to the password and the authenticator that signed in.
+    for column, other in (("password_hash","password_hash||' '"),("encrypted_totp","encrypted_totp||'x'::bytea")):
+        minute()
+        status, browser, *_ = right(owner)
+        assert status == 200
+        guess(owner)
+        with psycopg.connect(database, autocommit=True) as db:
+            previous = db.execute(f"SELECT {column} FROM local_account WHERE id=%s", (owner["subject"],)).fetchone()[0]
+            db.execute(f"UPDATE local_account SET {column}={other} WHERE id=%s", (owner["subject"],))
+        assert attempt(owner, token(), browser)[0] == 429, f"a change of {column} ends it"
+        with psycopg.connect(database, autocommit=True) as db:
+            db.execute(f"UPDATE local_account SET {column}=%s WHERE id=%s", (previous, owner["subject"]))
+    assert attempt(owner, token(), browser, token())[0] == 401
+    with psycopg.connect(database, autocommit=True) as db:
+        db.execute("UPDATE known_browser SET expires_at=clock_timestamp() WHERE account_id=%s", (owner["subject"],))
+    assert attempt(owner, token(), browser, token())[0] == 429, "it ends after its time"
+    assert rows(owner) > 0
+    admin("fp_auth","operator","retire-account",owner["subject"])
+    assert rows(owner) == 0 and rows(partner) == 1
+    print("PASS a browser that an account has signed in on keeps its own limit through sign-out, for that account only, until "
+          "it expires, the password or authenticator changes or the account is reset")
+
+
+def verify_interrupted_sign_in(request, local_account, gateway, identity, database, records):
     """A code is spent in one transaction with its session. SIGSTOP makes Identity accept a request and not answer."""
     import psycopg
     from concurrent.futures import ThreadPoolExecutor
@@ -248,6 +477,13 @@ def verify_interrupted_sign_in(request, local_account, identity, database):
     assert request(AUTH+"/login", login)[0] == 401
     # The caller gives up first, as the Gateway does at its own limit.
     recovery = factors(account["codes"][0])
+
+    def dropped():
+        with psycopg.connect(records, autocommit=True) as db:
+            return db.execute("SELECT count(*) FROM credential_event WHERE account_id=%s AND action='sign_in_dropped'",
+                              (account["subject"],)).fetchone()[0]
+
+    assert dropped() == 0
     with silent():
         try:
             request(AUTH+"/recover", recovery, timeout=1)
@@ -256,13 +492,81 @@ def verify_interrupted_sign_in(request, local_account, identity, database):
             pass
         except URLError as failure:
             assert isinstance(failure.reason, TimeoutError), failure
+        for _ in range(20):
+            if dropped():
+                break
+            time.sleep(.1)
+    assert dropped() == 1, "a caller that leaves after correct factors is recorded"
     status, headers, payload = request(AUTH+"/recover", recovery)
     assert status == 200 and payload["actorId"] == account["actor"], (status, payload)
     established = sessions()
     assert request(AUTH+"/recover", recovery)[0] == 401
     assert sessions() == established
+    assert dropped() == 1
+    # The Gateway's proof of an address expires while the request waits behind four others of that address.
+    waiting = local_account("waiting", 8)
+
+    def from_address(login, password, code, left):
+        proof = jwt(gateway, {"iss":"fixture-gateway","sub":"fixture-gateway","aud":"fp.auth","scope":"auth:client-address",
+            "address":"192.0.2.240","exp":int(time.time())+left-5}, "fp-client-address+jwt")
+        return request(AUTH+"/recover", {"login":login,"password":password,"code":code},
+                       headers={"X-FP-Client-Address":proof}, timeout=20)[0]
+
+    def counted(address):
+        with psycopg.connect(records, autocommit=True) as db:
+            return dict(db.execute("SELECT budget_window,attempts FROM auth_budget WHERE principal=%s",
+                                   (hashlib.sha256(f"address:{address}".encode()).digest(),)).fetchall())
+
+    before = counted("127.0.0.1")
+    with silent(), ThreadPoolExecutor(5) as pool:
+        time.sleep((1.1 - time.time() % 1) % 1)
+        first = [pool.submit(from_address, waiting["login"], waiting["password"], code, 30) for code in waiting["codes"][:4]]
+        time.sleep(.5)
+        # The proof is valid for between two and three seconds more, and Identity keeps the others for three.
+        last = pool.submit(from_address, "nobody", token(), token(), 2)
+        assert [reply.result() for reply in first] == [503] * 4
+        assert last.result() == 401
+    assert sum(counted("192.0.2.240").values()) == 1, counted("192.0.2.240")
+    assert counted("127.0.0.1") == before, "an attempt that waited counts for the address that the Gateway stated"
+    # The list of passkeys asks Identity whether the account exists or not, so neither answer comes sooner.
+    with silent():
+        for login in (account["login"], "nobody"):
+            assert request(AUTH+"/passkeys/list", {"login":login}, cookie="__Host-fp_session="+token())[0] == 503, login
+    assert request(AUTH+"/passkeys/list", {"login":"nobody"}, cookie="__Host-fp_session="+token())[0] == 401
     print("PASS a sign-in that Identity does not answer, or whose caller gives up, leaves the verification or recovery "
-          "code valid; the code then gives exactly one session, also to two requests at once")
+          "code valid; the code then gives exactly one session, also to two requests at once; the lost caller is recorded")
+
+
+def verify_connections(request, database):
+    """Callers that leave while the database makes them wait, and whose statement then fails at the time limit for
+    locks, cost none of the pool's 12 connections."""
+    import psycopg
+    from concurrent.futures import ThreadPoolExecutor
+
+    def ask(timeout):
+        try:
+            return request("https://localhost:8443/health/ready", timeout=timeout)[0]
+        except (TimeoutError, URLError):
+            return None
+
+    with psycopg.connect(database) as db, ThreadPoolExecutor(24) as pool:
+        db.execute("LOCK TABLE local_account IN ACCESS EXCLUSIVE MODE")
+        for _ in range(4):
+            assert 200 not in pool.map(ask, [.7] * 24)
+            time.sleep(1)
+    time.sleep(3)
+    assert [ask(10) for _ in range(6)] == [200] * 6
+    # One connection is enough for that. All 12 wait at the table at the same time.
+    with psycopg.connect(database) as db, psycopg.connect(database, autocommit=True) as watcher, ThreadPoolExecutor(24) as pool:
+        db.execute("LOCK TABLE local_account IN ACCESS EXCLUSIVE MODE")
+        requests, waiting = [pool.submit(ask, 10) for _ in range(24)], 0
+        while not all(sent.done() for sent in requests):
+            waiting = max(waiting, watcher.execute("SELECT count(DISTINCT pid) FROM pg_locks WHERE NOT granted "
+                "AND relation='local_account'::regclass").fetchone()[0])
+            time.sleep(.05)
+    assert waiting == 12, f"{waiting} of 12 database connections are left"
+    time.sleep(3)
+    print("PASS fp_auth keeps all its database connections after callers that left while the database was blocked")
 
 
 def verify_account_recovery(request, admin, local_account, folder, provider, databases):
@@ -339,11 +643,11 @@ def verify_account_recovery(request, admin, local_account, folder, provider, dat
           "and restores the same canonical administrator")
 
 
-def jwt(signer, claims):
+def jwt(signer, claims, kind="JWT"):
     """A compact EdDSA JWT signed by a fixture workload key (no key ID: the trust entry's single key)."""
     def part(value):
         return urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).rstrip(b"=").decode()
-    message = part({"alg":"EdDSA","typ":"JWT"}) + "." + part(claims)
+    message = part({"alg":"EdDSA","typ":kind}) + "." + part(claims)
     return message + "." + urlsafe_b64encode(signer.sign(message.encode())).rstrip(b"=").decode()
 
 
@@ -608,7 +912,9 @@ def main():
     codes = [token(), token()]
     seed = secrets.token_bytes(20)
 
-    def request(url, payload=None, *, origin=ORIGIN, cookie=None, headers=None, timeout=4):
+    def request(url, payload=None, *, origin=ORIGIN, cookie=None, headers=None, timeout=10):
+        # The Gateway waits ten seconds for a sign-in. A slower answer than four is reported, not refused.
+        began = time.monotonic()
         headers = {"Origin":origin, **(headers or {})}
         if payload is not None:
             headers["Content-Type"] = "application/json"
@@ -620,6 +926,9 @@ def main():
                 return res.status, res.headers, json.load(res)
         except HTTPError as res:
             return res.status, res.headers, json.load(res)
+        finally:
+            if time.monotonic() - began > 4:
+                print(f"MEASURE {urlsplit(url).path} took {time.monotonic() - began:.1f} s", flush=True)
 
     def wait(server, url):
         for _ in range(80):
@@ -674,7 +983,10 @@ def main():
             FP_WORKLOAD_TRUST_FILE=str(trust),FP_IDENTITY_LISTEN="127.0.0.1:8444",
             FP_PROOF_PRIVATE_KEY_FILE=str(private),FP_IDENTITY_ORIGIN=IDENTITY,
             FP_IDENTITY_CA_FILE=CERT,FP_BROWSER_ORIGIN=ORIGIN,FP_PROOF_ISSUER=workload,
-            FP_PROVIDER_ID=provider,FP_LOCAL_ISSUER=issuer)
+            FP_PROVIDER_ID=provider,FP_LOCAL_ISSUER=issuer,
+            FP_GATEWAY_KEY_FILE=str(folder/("shell.pub" if browser else "client-address.pub")))
+        (folder/"client-address.pub").write_bytes(
+            fixture["gateway_key"].public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo))
         if browser and any(os.environ.get(mode) == "1" for mode in ("FP_TEST_ADMIN_K3S", "FP_TEST_WORKSPACE_K3S")):
             base_env.update(FP_IDENTITY_LISTEN="0.0.0.0:8444", FP_AUTH_LISTEN="0.0.0.0:8443")
         if browser:
@@ -771,7 +1083,14 @@ def main():
             account["actor"] = admin("identity","operator","fixture","create-user",name)
             admin("identity","operator","fixture","link",provider,account["subject"],account["actor"])
             return account
-        verify_interrupted_sign_in(request, local_account, processes["identity"], (folder/"identity-migration").read_text())
+        verify_interrupted_sign_in(request, local_account, fixture["gateway_key"], processes["identity"],
+            *((folder/f"{component}-migration").read_text() for component in ("identity","fp_auth")))
+        verify_connections(request, (folder/"fp_auth-migration").read_text())
+        verify_heads(ctx)
+        verify_limits(request, local_account, fixture["gateway_key"])
+        verify_places(request, local_account, fixture["gateway_key"], processes["auth"], ctx,
+            (folder/"fp_auth-runtime").read_text())
+        verify_known_browsers(request, admin, local_account, fixture["gateway_key"], (folder/"fp_auth-migration").read_text())
         if os.environ.get("FP_TEST_REPLACE_AUTHENTICATOR") == "1":
             verify_authenticator_replacement(request, local_account, (folder/"fp_auth-migration").read_text())
         if os.environ.get("FP_TEST_ACCOUNT_RECOVERY") == "1":
@@ -802,6 +1121,10 @@ def main():
         status, headers, _ = request(AUTH+"/recover", {**credentials, "code":codes[1]})
         assert status == 503 and headers.get("Set-Cookie") is None
         assert request(AUTH+"/recover", {**credentials, "code":codes[1]})[0] == 401, "Identity's refusal spends the code"
+        import psycopg
+        with psycopg.connect((folder/"fp_auth-migration").read_text()) as db:
+            assert not db.execute("SELECT count(*) FROM known_browser WHERE account_id=%s", (subject,)).fetchone()[0], \
+                "an account that Identity refuses is remembered on no browser"
         print("PASS operator recovery to replacement credentials preserves canonical actor; retired credentials cannot establish a session")
         for _ in range(8):
             code = request(AUTH+"/login",{**credentials,"login":"nonexistent"})[0]

@@ -25,9 +25,34 @@ In the separate operator boundary run `fp-auth operator bootstrap LOGIN PASSWORD
 
 Login and recovery enforce the configured origin and return a host-only Secure HttpOnly session cookie. Enrollment requires fresh credentials and a one-use, three-minute server-held ceremony bound to an HttpOnly cookie. Assertions require user verification and the configured RP/origin. The verification fixture uses a software authenticator. Browser/device compatibility and real deployment remains an integration gate.
 
+## Limits of failed attempts
+
+fp_auth counts failed attempts for each minute: 60 for one client address and 8 for one account over all addresses. An IPv6 address counts as its /64 network. An attempt is counted before it is checked and given back when the factors were right, so successful sign-ins use up neither limit. Passkey sign-ins and enrollment invitations name no account, so they count for the address only. An address can begin 600 passkey sign-ins in a minute. Above a limit the answer is `429` with `Retry-After: 60`. Unknown sign-in names are counted like real ones.
+
+The Gateway states the client's address in a proof that it signs with its session key, and replaces whatever the client sent. Mount the Gateway's public key and name it in `FP_GATEWAY_KEY_FILE`. The proof has a type, audience and scope of its own, so fp_auth accepts no other proof of the Gateway here. Without the key or a valid proof, fp_auth counts the address of the connection. Behind a Gateway, all clients then share one limit. A proof is valid for a few seconds, so keep the clocks of both in step. If the proofs of the Gateway arrive expired, the log says so once in a minute. Apply migration 0011 first.
+
+### Known browsers
+
+After a sign-in the browser gets a random token in the cookie `__Host-fp_browser`, and fp_auth keeps only its digest. Attempts for that account from that browser have a limit of their own, 8 failed ones in a minute. They do not count for the address or the account, so others who fail there do not keep the member out. The cookie replaces no factor.
+
+- It lasts 90 days from the last sign-in, and each sign-in replaces it. Signing out keeps it. An account has at most 20 such browsers; the one that signed in longest ago gives way.
+- It helps only the accounts that signed in on that browser. fp_auth sets it only after a complete sign-in and treats an unknown one like none, so it tells nobody which accounts exist.
+- It ends when the password or the authenticator changes, when an administrator or the operator resets the account, and when Identity refuses the account a session, for example because it is suspended.
+- fp_auth does not learn that a member was removed from an organization. The cookie then stays until one of the events above or its time, and opens nothing.
+
+What remains: while the 8 failed attempts of a minute for an account are used up, its owner cannot sign in with a password on a new browser. A passkey still works, because it counts for the address only. Passkey sign-ins do not use the cookie, so when an address has used up its 60, they wait for the next minute. Apply migration 0012 first.
+
+### Places
+
+Eight requests run at once, because each password hash needs 19 MiB. A hash keeps its place until it ends, also when the caller has left. Other requests wait for a place: a sign-in for at most six seconds, every other request for one. After that the answer is `503`.
+
+One client address has at most 4 of the places and 128 requests in hand, with those that wait. Its further requests wait behind its own ones, not before those of others. This holds for every request that needs a place, with sign-outs. An IPv6 address counts as its /56 network here, because providers give a customer up to 256 networks of 64 bits. All addresses together have 1,024 requests in hand.
+
+What remains: somebody with eight or more IPv4 addresses or /56 networks can still fill all 1,024, and then everybody gets `503` until there is room again. With fewer, the sign-ins of others take longer. People who share an address share its places and its queue, so one of them can keep the others waiting there, also on a known browser.
+
 ## Single use of codes
 
-Signing in spends the verification code or recovery code in one transaction with the creation of the session at Identity. If Identity does not answer, or the caller gives up, the code stays valid. If Identity refuses the account, the code is spent. The session leaves fp_auth only after the commit, so one code never gives two sessions. A session that Identity created for a lost request expires unused: its handle was never sent. If the answer is lost after the commit, the code is spent and a new one is needed.
+Signing in spends the verification code or recovery code in one transaction with the creation of the session at Identity. If Identity does not answer, or the caller gives up, the code stays valid. If Identity refuses the account, the code is spent. The session leaves fp_auth only after the commit, so one code never gives two sessions. A session that Identity created for a lost request expires unused: its handle was never sent. If the answer is lost after the commit, the code is spent and a new one is needed. When a caller drops the connection after its factors were right and before the answer, `credential_event` records `sign_in_dropped` for the account.
 
 Known limit: every other step that asks for a code spends it before its own work. These are a password change, new recovery codes, an authenticator replacement, a device password, passkey enrollment and removal, and the administrator changes that ask for a code. If such a step fails or its answer is lost, wait for a new verification code before you try again. If you used a recovery code to replace the authenticator, use another one.
 

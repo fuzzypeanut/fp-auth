@@ -11,6 +11,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use std::{collections::HashSet, fs};
 use totp_rs::{Algorithm, TOTP};
 use uuid::Uuid;
+use crate::limits::Attempt;
 
 pub fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
@@ -69,29 +70,17 @@ pub(crate) fn new_recovery_codes() -> Result<Vec<String>> {
     (0..8).map(|_| Ok(URL_SAFE_NO_PAD.encode(random::<32>()?))).collect()
 }
 
+/// Starts a transaction, to its end even if the caller gives up meanwhile. With sqlx 0.8.6 the connection
+/// would otherwise return to the pool inside the open transaction and hold locks that later requests wait for.
+pub(crate) async fn begin(db: &PgPool) -> Result<Transaction<'static, Postgres>> {
+    let db = db.clone();
+    Ok(tokio::spawn(async move { db.begin().await }).await??)
+}
+
 pub(crate) async fn record(tx: &mut Transaction<'_, Postgres>, action: &str, account: Option<Uuid>) -> Result<()> {
     sqlx::query("INSERT INTO credential_event (id,account_id,action) VALUES ($1,$2,$3)")
         .bind(Uuid::new_v4()).bind(account).bind(action).execute(&mut **tx).await?;
     Ok(())
-}
-
-pub async fn reserve(db: &PgPool, login: &str, peer: &str) -> Result<bool> {
-    let mut tx = db.begin().await?;
-    let budget_window = Utc::now().timestamp().div_euclid(60);
-    let mut allowed = true;
-    for (principal, limit) in [("global".to_owned(), 300), (format!("peer:{peer}"), 60), (format!("login:{login}"), 8)] {
-        let digest = Sha256::digest(principal.as_bytes());
-        let attempts: i32 = sqlx::query_scalar("INSERT INTO auth_budget (principal,budget_window,attempts)
-            VALUES ($1,$2,1) ON CONFLICT (principal,budget_window)
-            DO UPDATE SET attempts=least(auth_budget.attempts,300)+1 RETURNING attempts")
-            .bind(digest.as_slice()).bind(budget_window).fetch_one(&mut *tx).await?;
-        if attempts > limit {
-            allowed = false;
-            break;
-        }
-    }
-    tx.commit().await?;
-    Ok(allowed)
 }
 
 pub struct Factors {
@@ -105,8 +94,8 @@ pub struct Factors {
 type Verified = (Uuid, String, i64);
 
 /// Accepts the factors and spends the code at once.
-pub async fn verify_factors(db: &PgPool, key: &LessSafeKey, dummy: &str, factors: Factors) -> Result<Option<Verified>> {
-    let Some((tx, verified)) = accept_factors(db, key, dummy, factors).await? else { return Ok(None) };
+pub async fn verify_factors(db: &PgPool, key: &LessSafeKey, dummy: &str, factors: Factors, attempt: &mut Attempt) -> Result<Option<Verified>> {
+    let Some((tx, verified)) = accept_factors(db, key, dummy, factors, attempt).await? else { return Ok(None) };
     tx.commit().await?;
     Ok(Some(verified))
 }
@@ -114,17 +103,17 @@ pub async fn verify_factors(db: &PgPool, key: &LessSafeKey, dummy: &str, factors
 /// Accepts the factors in a transaction that spends the code, for the caller to commit. Until then the code's row is
 /// locked, so a second request with the same code waits, and is refused after the commit. Nothing that the factors
 /// allow may leave this service before the commit. A refusal is recorded here.
-pub async fn accept_factors(db: &PgPool, key: &LessSafeKey, dummy: &str, factors: Factors)
+pub async fn accept_factors(db: &PgPool, key: &LessSafeKey, dummy: &str, factors: Factors, attempt: &mut Attempt)
     -> Result<Option<(Transaction<'static, Postgres>, Verified)>> {
     let account: Option<(Uuid, String, i64)> = sqlx::query_as(
         "SELECT id,password_hash,passkey_generation FROM local_account WHERE login=$1 AND enabled")
         .bind(&factors.login).fetch_optional(db).await?;
     let expected = account.as_ref().map_or(dummy, |(_, hash, _)| hash).to_owned();
     let password = factors.password;
-    let verified = tokio::task::spawn_blocking(move || {
+    let verified = attempt.blocking(move || {
         PasswordHash::new(&expected).is_ok_and(|hash| Argon2::default().verify_password(password.as_bytes(), &hash).is_ok())
     }).await?;
-    let mut tx = db.begin().await?;
+    let mut tx = begin(db).await?;
     let (Some((subject, password_hash, generation)), true) = (account, verified) else {
         record(&mut tx, "denied", None).await?;
         tx.commit().await?;
@@ -159,7 +148,7 @@ pub async fn accept_factors(db: &PgPool, key: &LessSafeKey, dummy: &str, factors
 }
 
 pub async fn remove_passkeys(db: &PgPool, subject: Uuid, password_hash: &str, generation: i64, key: Option<Uuid>) -> Result<bool> {
-    let mut tx = db.begin().await?;
+    let mut tx = begin(db).await?;
     let updated = sqlx::query("UPDATE local_account SET passkey_generation=passkey_generation+1
         WHERE id=$1 AND enabled AND password_hash=$2 AND passkey_generation=$3
         AND ($4::uuid IS NULL OR EXISTS (SELECT FROM passkey_credential WHERE account_id=$1 AND management_id=$4))")
@@ -175,9 +164,9 @@ pub async fn remove_passkeys(db: &PgPool, subject: Uuid, password_hash: &str, ge
     Ok(updated)
 }
 
-pub async fn change_password(db: &PgPool, subject: Uuid, previous: &str, replacement: String) -> Result<bool> {
-    let hash = tokio::task::spawn_blocking(move || password_hash(replacement)).await??;
-    let mut tx = db.begin().await?;
+pub async fn change_password(db: &PgPool, subject: Uuid, previous: &str, replacement: String, attempt: &mut Attempt) -> Result<bool> {
+    let hash = attempt.blocking(move || password_hash(replacement)).await??;
+    let mut tx = begin(db).await?;
     let updated = sqlx::query("UPDATE local_account SET password_hash=$3 WHERE id=$1 AND password_hash=$2 AND enabled")
         .bind(subject).bind(previous).bind(hash).execute(&mut *tx).await?.rows_affected() == 1;
     if updated {
@@ -189,7 +178,7 @@ pub async fn change_password(db: &PgPool, subject: Uuid, previous: &str, replace
 
 pub async fn rotate_recovery_codes(db: &PgPool, subject: Uuid) -> Result<Vec<String>> {
     let codes = new_recovery_codes()?;
-    let mut tx = db.begin().await?;
+    let mut tx = begin(db).await?;
     let enabled: Option<Uuid> = sqlx::query_scalar("SELECT id FROM local_account WHERE id=$1 AND enabled FOR UPDATE")
         .bind(subject).fetch_optional(&mut *tx).await?;
     ensure!(enabled.is_some(), "credential account unavailable");
@@ -223,12 +212,12 @@ pub(crate) async fn insert_account(tx: &mut Transaction<'_, Postgres>, key: &Les
 /// are skipped so a retry is safe. `administrator` names the canonical account administrator who reset the account;
 /// without one the installation operator retired it.
 pub async fn retire_subjects(db: &PgPool, subjects: &[Uuid], administrator: Option<Uuid>) -> Result<()> {
-    let mut tx = db.begin().await?;
+    let mut tx = begin(db).await?;
     for &subject in subjects {
         let enabled: Option<bool> = sqlx::query_scalar("SELECT enabled FROM local_account WHERE id=$1 FOR UPDATE")
             .bind(subject).fetch_optional(&mut *tx).await?;
         let Some(enabled) = enabled else { continue };
-        for table in ["recovery_code", "passkey_credential", "passkey_challenge", "authenticator_replacement"] {
+        for table in ["recovery_code", "passkey_credential", "passkey_challenge", "authenticator_replacement", "known_browser"] {
             sqlx::query(&format!("DELETE FROM {table} WHERE account_id=$1")).bind(subject).execute(&mut *tx).await?;
         }
         if enabled {
@@ -251,6 +240,7 @@ pub async fn operator(db: &PgPool, key: &LessSafeKey, args: &[&str]) -> Result<(
                 .bind(Utc::now().timestamp().div_euclid(60)-1).execute(db).await?;
             sqlx::query("DELETE FROM passkey_challenge WHERE expires_at<clock_timestamp()").execute(db).await?;
             sqlx::query("DELETE FROM authenticator_replacement WHERE expires_at<clock_timestamp()").execute(db).await?;
+            sqlx::query("DELETE FROM known_browser WHERE expires_at<clock_timestamp()").execute(db).await?;
         }
         [command @ ("bootstrap" | "add-account"), login, password, seed, recovery] => {
             ensure!(valid_login(login), "invalid login");
@@ -267,7 +257,7 @@ pub async fn operator(db: &PgPool, key: &LessSafeKey, args: &[&str]) -> Result<(
                 && codes.iter().all(|code| valid_recovery(code)), "invalid recovery input");
             let subject = Uuid::new_v4();
             let hash = password_hash(password.to_owned())?;
-            let mut tx = db.begin().await?;
+            let mut tx = begin(db).await?;
             sqlx::query("LOCK TABLE local_account IN EXCLUSIVE MODE").execute(&mut *tx).await?;
             let has_accounts: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM local_account)")
                 .fetch_one(&mut *tx).await?;

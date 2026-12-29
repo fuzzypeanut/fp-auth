@@ -17,7 +17,7 @@ compose() { docker compose -p "$project" -f "$platform/components/deploy/compose
 cleanup() {
     docker rm -f "$project-conformance" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
-    if ((${#built[@]})); then docker image rm "${built[@]}" >/dev/null 2>&1 || true; fi
+    if ((${#built[@]})); then docker image rm --no-prune "${built[@]}" >/dev/null 2>&1 || true; fi
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
     rmdir "$root"
 }
@@ -30,7 +30,12 @@ image() {
     # A disposable Dockerfile copy bounds build parallelism without changing the release build.
     awk -v jobs="${CARGO_BUILD_JOBS:-4}" '{print} /^FROM .* AS .*$/ {print "ENV CARGO_BUILD_JOBS=" jobs}' \
         "$context/Dockerfile" >"$root/$component.Dockerfile"
-    docker build -q -f "$root/$component.Dockerfile" -t "$tag" "$context" >/dev/null
+    # The output appears only if the build fails, its last 60 lines.
+    docker build -f "$root/$component.Dockerfile" -t "$tag" "$context" >"$root/build.log" 2>&1 || {
+        echo "FAIL building $component. Its last lines:" >&2
+        tail -n 60 "$root/build.log" >&2
+        return 1
+    }
     echo "$tag"
 }
 auth=$(image fp-auth "${FP_TEST_FP_AUTH_IMAGE:-}" .)
