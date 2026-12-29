@@ -1,12 +1,13 @@
 """Real TLS password, MFA, recovery and canonical session integration for Rust fp_auth."""
 from base64 import b32decode, b32encode, urlsafe_b64encode
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import hmac
 import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import ssl
 import struct
 import subprocess
@@ -211,6 +212,57 @@ def verify_authenticator_replacement(request, local_account, database):
                           (owner["subject"],)).fetchone()[0] == 0
     print("PASS authenticator replacement revokes other sessions of the account only, rejects the old seed and "
           "every prior recovery code, accepts the new seed and single-use codes, and records metadata-only events")
+
+
+def verify_interrupted_sign_in(request, local_account, identity, database):
+    """A code is spent in one transaction with its session. SIGSTOP makes Identity accept a request and not answer."""
+    import psycopg
+    from concurrent.futures import ThreadPoolExecutor
+    account = local_account("interrupted", 2)
+
+    def factors(code):
+        return {"login":account["login"],"password":account["password"],"code":code}
+
+    def sessions():
+        with psycopg.connect(database, autocommit=True) as db:
+            return db.execute("SELECT count(*) FROM platform_session WHERE user_id=%s", (account["actor"],)).fetchone()[0]
+
+    @contextmanager
+    def silent():
+        identity.send_signal(signal.SIGSTOP)
+        try:
+            yield
+        finally:
+            identity.send_signal(signal.SIGCONT)
+
+    remaining = 30 - time.time() % 30
+    if remaining < 15:
+        time.sleep(remaining + .1)
+    login = factors(totp(account["seed"]))
+    with silent():
+        status, headers, _ = request(AUTH+"/login", login)
+        assert status == 503 and headers.get("Set-Cookie") is None, status
+    with ThreadPoolExecutor(2) as pool:
+        replies = sorted(reply[0] for reply in pool.map(lambda _: request(AUTH+"/login", login), range(2)))
+    assert replies == [200, 401], replies
+    assert request(AUTH+"/login", login)[0] == 401
+    # The caller gives up first, as the Gateway does at its own limit.
+    recovery = factors(account["codes"][0])
+    with silent():
+        try:
+            request(AUTH+"/recover", recovery, timeout=1)
+            raise AssertionError("Identity answered while it was stopped")
+        except TimeoutError:
+            pass
+        except URLError as failure:
+            assert isinstance(failure.reason, TimeoutError), failure
+    status, headers, payload = request(AUTH+"/recover", recovery)
+    assert status == 200 and payload["actorId"] == account["actor"], (status, payload)
+    established = sessions()
+    assert request(AUTH+"/recover", recovery)[0] == 401
+    assert sessions() == established
+    print("PASS a sign-in that Identity does not answer, or whose caller gives up, leaves the verification or recovery "
+          "code valid; the code then gives exactly one session, also to two requests at once")
 
 
 def verify_account_recovery(request, admin, local_account, folder, provider, databases):
@@ -556,7 +608,7 @@ def main():
     codes = [token(), token()]
     seed = secrets.token_bytes(20)
 
-    def request(url, payload=None, *, origin=ORIGIN, cookie=None, headers=None):
+    def request(url, payload=None, *, origin=ORIGIN, cookie=None, headers=None, timeout=4):
         headers = {"Origin":origin, **(headers or {})}
         if payload is not None:
             headers["Content-Type"] = "application/json"
@@ -564,7 +616,7 @@ def main():
             headers["Cookie"] = cookie
         req = Request(url, headers=headers, data=None if payload is None else json.dumps(payload).encode())
         try:
-            with urlopen(req, context=ctx, timeout=4) as res:
+            with urlopen(req, context=ctx, timeout=timeout) as res:
                 return res.status, res.headers, json.load(res)
         except HTTPError as res:
             return res.status, res.headers, json.load(res)
@@ -669,7 +721,7 @@ def main():
             admin("fp_auth","operator",*bootstrap,success=False)
             admin("identity","operator","fixture","link",provider,subject,actor)
 
-        logs = []
+        logs, processes = [], {}
         for service, component, base in (("identity","identity",IDENTITY),
                                          ("auth","fp_auth","https://localhost:8443")):
             started = time.monotonic()
@@ -681,6 +733,7 @@ def main():
             running = stack.enter_context(subprocess.Popen(["/app/fp-"+("auth" if service == "auth" else "identity")],
                 env=env(component,"runtime"), stdout=output, stderr=subprocess.STDOUT))
             stack.callback(running.terminate)
+            processes[service] = running
             wait(running,base)
             print(f"MEASURE {component} startup to TLS readiness {(time.monotonic()-started)*1000:.1f}ms")
 
@@ -718,6 +771,7 @@ def main():
             account["actor"] = admin("identity","operator","fixture","create-user",name)
             admin("identity","operator","fixture","link",provider,account["subject"],account["actor"])
             return account
+        verify_interrupted_sign_in(request, local_account, processes["identity"], (folder/"identity-migration").read_text())
         if os.environ.get("FP_TEST_REPLACE_AUTHENTICATOR") == "1":
             verify_authenticator_replacement(request, local_account, (folder/"fp_auth-migration").read_text())
         if os.environ.get("FP_TEST_ACCOUNT_RECOVERY") == "1":
@@ -747,6 +801,7 @@ def main():
         assert status == 200 and result["actorId"] == actor, (status,result)
         status, headers, _ = request(AUTH+"/recover", {**credentials, "code":codes[1]})
         assert status == 503 and headers.get("Set-Cookie") is None
+        assert request(AUTH+"/recover", {**credentials, "code":codes[1]})[0] == 401, "Identity's refusal spends the code"
         print("PASS operator recovery to replacement credentials preserves canonical actor; retired credentials cannot establish a session")
         for _ in range(8):
             code = request(AUTH+"/login",{**credentials,"login":"nonexistent"})[0]
