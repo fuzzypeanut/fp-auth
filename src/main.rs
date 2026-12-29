@@ -105,18 +105,37 @@ fn https_origin(raw: &str) -> Result<Url> {
     Ok(url)
 }
 
-async fn establish(app: &App, subject: Uuid) -> Result<Session> {
+/// Creates a session at Identity. None means that Identity refused this account. An error leaves the outcome open.
+async fn establish(app: &App, subject: Uuid) -> Result<Option<Session>> {
     let url = app.identity.join("/internal/v1/identity/sessions")?;
     let reply = app.client.post(url).bearer_auth(app.proof(&subject.to_string(),"identity:establish")?)
         .send().await?;
+    if reply.status() == StatusCode::FORBIDDEN { return Ok(None); }
     ensure!(reply.status() == StatusCode::CREATED,"session establishment rejected");
     let session: Session = reply.json().await?;
     ensure!(credentials::valid_recovery(&session.handle) && session.expires_at > Utc::now(),
         "invalid session result");
-    // Audit names the canonical account as the target of this account's credential changes.
+    Ok(Some(session))
+}
+
+/// Audit names the canonical account as the target of this account's credential changes.
+async fn remember_actor(db: impl sqlx::PgExecutor<'_>, subject: Uuid, session: &Session) -> Result<()> {
     sqlx::query("UPDATE local_account SET canonical_actor=$2 WHERE id=$1 AND canonical_actor IS DISTINCT FROM $2")
-        .bind(subject).bind(session.actor_id).execute(&app.db).await?;
-    Ok(session)
+        .bind(subject).bind(session.actor_id).execute(db).await?;
+    Ok(())
+}
+
+/// Signs in with a password and a code. The code is spent in one transaction with the creation of the session, so a
+/// request that Identity does not answer, or that the Gateway gives up, leaves it valid. The session leaves this
+/// service only after the commit, so one code never gives two. Identity may keep a session whose handle nobody
+/// received. A refusal by Identity spends the code.
+async fn sign_in(app: &App, factors: Factors) -> Result<Response> {
+    let Some((mut tx, (subject, ..))) = credentials::accept_factors(&app.db,&app.key,&app.dummy,factors).await?
+        else { return Ok(failure(StatusCode::UNAUTHORIZED,"AUTHENTICATION_REQUIRED")) };
+    let session = establish(app,subject).await?;
+    if let Some(session) = &session { remember_actor(&mut *tx,subject,session).await?; }
+    tx.commit().await?;
+    Ok(session.map_or_else(unavailable,session_response))
 }
 
 enum PasswordOperation { Login, Recover, RotateRecovery, ReplaceAuthenticator, ChangePassword(String), RemovePasskeys(Option<Uuid>), ManageAdministrator(AdministratorMutation), ResetAuthenticator(ResetCommand), IssueDevice(DeviceIssue) }
@@ -163,6 +182,9 @@ async fn password_flow(app: Arc<App>, peer: SocketAddr, headers: HeaderMap,
         Err(_) => return unavailable(),
     }
     let factors = Factors { login:body.login,password:body.password,code:body.code,recovery };
+    if matches!(operation, PasswordOperation::Login | PasswordOperation::Recover) {
+        return sign_in(&app,factors).await.unwrap_or_else(|_| unavailable());
+    }
     match credentials::verify_factors(&app.db,&app.key,&app.dummy,factors).await {
         Ok(Some((subject,previous,generation))) => {
             // Identity itself binds administrator commands to the session's exact verified subject.
@@ -203,7 +225,7 @@ async fn password_flow(app: Arc<App>, peer: SocketAddr, headers: HeaderMap,
                     Some(handle) => issue_device(&app,subject,handle,input).await,
                     None => failure(StatusCode::UNAUTHORIZED,"AUTHENTICATION_REQUIRED"),
                 },
-                _ => session_response(&app,subject).await,
+                PasswordOperation::Login | PasswordOperation::Recover => unavailable(),
             }
         }
         Ok(None) => failure(StatusCode::UNAUTHORIZED,"AUTHENTICATION_REQUIRED"),
@@ -346,8 +368,7 @@ async fn verify_credential_session(app: &App, subject: Uuid, handle: &str) -> Re
     }
 }
 
-async fn session_response(app: &App, subject: Uuid) -> Response {
-    let Ok(session) = establish(app,subject).await else { return unavailable() };
+fn session_response(session: Session) -> Response {
     let mut res = response(StatusCode::OK,json!({"actorId":session.actor_id,"expiresAt":session.expires_at}));
     let cookie = format!("{COOKIE}={}; Path=/; Secure; HttpOnly; SameSite=Lax",session.handle);
     let Ok(cookie) = header::HeaderValue::from_str(&cookie) else { return unavailable() };

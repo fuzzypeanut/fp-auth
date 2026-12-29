@@ -13,7 +13,7 @@ use std::{net::SocketAddr, sync::Arc};
 use uuid::Uuid;
 use webauthn_rs::prelude::*;
 
-use crate::{App, CredentialRequest, credentials::{Factors, verify_factors, reserve}, failure, session_response, unavailable, response};
+use crate::{App, CredentialRequest, credentials::{Factors, verify_factors, reserve}, establish, failure, remember_actor, session_response, unavailable, response};
 
 const COOKIE: &str = "__Host-fp_passkey";
 
@@ -180,7 +180,10 @@ pub async fn finish_authentication(State(app): State<Arc<App>>,ConnectInfo(peer)
     if !cookie_matches(&headers,body.challenge_id) { return denied(); }
     match verify(&app,body).await {
         Ok(Some(subject)) => {
-            let mut res = session_response(&app,subject).await;
+            let mut res = match establish(&app,subject).await {
+                Ok(Some(session)) if remember_actor(&app.db,subject,&session).await.is_ok() => session_response(session),
+                _ => unavailable(),
+            };
             clear_cookie(&mut res);
             res
         }

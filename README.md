@@ -25,6 +25,12 @@ In the separate operator boundary run `fp-auth operator bootstrap LOGIN PASSWORD
 
 Login and recovery enforce the configured origin and return a host-only Secure HttpOnly session cookie. Enrollment requires fresh credentials and a one-use, three-minute server-held ceremony bound to an HttpOnly cookie. Assertions require user verification and the configured RP/origin. The verification fixture uses a software authenticator. Browser/device compatibility and real deployment remains an integration gate.
 
+## Single use of codes
+
+Signing in spends the verification code or recovery code in one transaction with the creation of the session at Identity. If Identity does not answer, or the caller gives up, the code stays valid. If Identity refuses the account, the code is spent. The session leaves fp_auth only after the commit, so one code never gives two sessions. A session that Identity created for a lost request expires unused: its handle was never sent. If the answer is lost after the commit, the code is spent and a new one is needed.
+
+Known limit: every other step that asks for a code spends it before its own work. These are a password change, new recovery codes, an authenticator replacement, a device password, passkey enrollment and removal, and the administrator changes that ask for a code. If such a step fails or its answer is lost, wait for a new verification code before you try again. If you used a recovery code to replace the authenticator, use another one.
+
 ## Recovery-code rotation
 
 The Account screen can replace recovery codes after fresh password and TOTP verification against the local account bound to the current platform session. Apply the credential migration and deploy the matching Identity and Gateway before using the feature. Rotation commits the replacement digests and a credential event together. Only the successful response returns plaintext codes. If the response is lost, fresh verification can replace the codes again.

@@ -21,8 +21,11 @@ platform=$(jq -er '.platform.commit' "$source/compat/suite.json")
 git init -q "$work/platform"
 git -C "$work/platform" remote add origin https://github.com/fuzzypeanut/fuzzypeanut
 git -C "$work/platform" fetch -q --depth=1 --filter=blob:none origin "$platform"
-git -C "$work/platform" checkout -q "$platform" -- tools/distribution/{notices.sh,notices,describe_image.py,release-image.py}
+git -C "$work/platform" checkout -q "$platform" -- tools/distribution/{notices.sh,notices,describe_image.py,release-image.py,oci.sh}
 distribution=$work/platform/tools/distribution
+# image_notice: release-image.py refuses an image whose description does not end with exactly these words.
+# shellcheck source=/dev/null
+source "$distribution/oci.sh"
 if [[ "$arch" == index ]]; then
     [[ $# == 4 && "$4" =~ ^[1-9][0-9]*$ ]] || { echo 'Usage: bash tools/candidate.sh index AMD64 ARM64 NUMBER' >&2; exit 2; }
     mkdir "${FP_CANDIDATE_OUT:?Set FP_CANDIDATE_OUT to a new directory}"
@@ -57,7 +60,7 @@ export SOURCE_DATE_EPOCH
 SOURCE_DATE_EPOCH=$(git log -1 --format=%ct "$revision")
 docker buildx build --builder "$builder" --platform "linux/$arch" --tag "ghcr.io/fuzzypeanut/fp-auth:git-$revision" --provenance=mode=max --sbom=true \
     --label "org.opencontainers.image.revision=$revision" \
-    --label "org.opencontainers.image.description=FuzzyPeanut fp-auth: development release, not for production" \
+    --label "org.opencontainers.image.description=FuzzyPeanut fp-auth: ${image_notice:?}" \
     --label org.opencontainers.image.source=https://github.com/fuzzypeanut/fp-auth \
     --label org.opencontainers.image.licenses=Apache-2.0 \
     --build-context "fp-notices=$work/notices" --file "$work/Dockerfile" \

@@ -101,7 +101,21 @@ pub struct Factors {
     pub recovery: bool,
 }
 
-pub async fn verify_factors(db: &PgPool, key: &LessSafeKey, dummy: &str, factors: Factors) -> Result<Option<(Uuid,String,i64)>> {
+/// The account whose factors were accepted: its subject, password hash and passkey generation.
+type Verified = (Uuid, String, i64);
+
+/// Accepts the factors and spends the code at once.
+pub async fn verify_factors(db: &PgPool, key: &LessSafeKey, dummy: &str, factors: Factors) -> Result<Option<Verified>> {
+    let Some((tx, verified)) = accept_factors(db, key, dummy, factors).await? else { return Ok(None) };
+    tx.commit().await?;
+    Ok(Some(verified))
+}
+
+/// Accepts the factors in a transaction that spends the code, for the caller to commit. Until then the code's row is
+/// locked, so a second request with the same code waits, and is refused after the commit. Nothing that the factors
+/// allow may leave this service before the commit. A refusal is recorded here.
+pub async fn accept_factors(db: &PgPool, key: &LessSafeKey, dummy: &str, factors: Factors)
+    -> Result<Option<(Transaction<'static, Postgres>, Verified)>> {
     let account: Option<(Uuid, String, i64)> = sqlx::query_as(
         "SELECT id,password_hash,passkey_generation FROM local_account WHERE login=$1 AND enabled")
         .bind(&factors.login).fetch_optional(db).await?;
@@ -139,8 +153,9 @@ pub async fn verify_factors(db: &PgPool, key: &LessSafeKey, dummy: &str, factors
         _ => "denied",
     };
     record(&mut tx, action, accepted.then_some(subject)).await?;
+    if accepted { return Ok(Some((tx, (subject, password_hash, generation)))); }
     tx.commit().await?;
-    Ok(accepted.then_some((subject,password_hash,generation)))
+    Ok(None)
 }
 
 pub async fn remove_passkeys(db: &PgPool, subject: Uuid, password_hash: &str, generation: i64, key: Option<Uuid>) -> Result<bool> {
