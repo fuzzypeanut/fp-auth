@@ -537,6 +537,38 @@ def verify_interrupted_sign_in(request, local_account, gateway, identity, databa
           "code valid; the code then gives exactly one session, also to two requests at once; the lost caller is recorded")
 
 
+def verify_connections(request, database):
+    """Callers that leave while the database makes them wait, and whose statement then fails at the time limit for
+    locks, cost none of the pool's 12 connections."""
+    import psycopg
+    from concurrent.futures import ThreadPoolExecutor
+
+    def ask(timeout):
+        try:
+            return request("https://localhost:8443/health/ready", timeout=timeout)[0]
+        except (TimeoutError, URLError):
+            return None
+
+    with psycopg.connect(database) as db, ThreadPoolExecutor(24) as pool:
+        db.execute("LOCK TABLE local_account IN ACCESS EXCLUSIVE MODE")
+        for _ in range(4):
+            assert 200 not in pool.map(ask, [.7] * 24)
+            time.sleep(1)
+    time.sleep(3)
+    assert [ask(10) for _ in range(6)] == [200] * 6
+    # One connection is enough for that. All 12 wait at the table at the same time.
+    with psycopg.connect(database) as db, psycopg.connect(database, autocommit=True) as watcher, ThreadPoolExecutor(24) as pool:
+        db.execute("LOCK TABLE local_account IN ACCESS EXCLUSIVE MODE")
+        requests, waiting = [pool.submit(ask, 10) for _ in range(24)], 0
+        while not all(sent.done() for sent in requests):
+            waiting = max(waiting, watcher.execute("SELECT count(DISTINCT pid) FROM pg_locks WHERE NOT granted "
+                "AND relation='local_account'::regclass").fetchone()[0])
+            time.sleep(.05)
+    assert waiting == 12, f"{waiting} of 12 database connections are left"
+    time.sleep(3)
+    print("PASS fp_auth keeps all its database connections after callers that left while the database was blocked")
+
+
 def verify_account_recovery(request, admin, local_account, folder, provider, databases):
     """Operator recovery of an operator-managed administrator after loss of every browser-held factor."""
     import psycopg
@@ -1053,6 +1085,7 @@ def main():
             return account
         verify_interrupted_sign_in(request, local_account, fixture["gateway_key"], processes["identity"],
             *((folder/f"{component}-migration").read_text() for component in ("identity","fp_auth")))
+        verify_connections(request, (folder/"fp_auth-migration").read_text())
         verify_heads(ctx)
         verify_limits(request, local_account, fixture["gateway_key"])
         verify_places(request, local_account, fixture["gateway_key"], processes["auth"], ctx,
