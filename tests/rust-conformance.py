@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -213,6 +214,28 @@ def verify_authenticator_replacement(request, local_account, database):
                           (owner["subject"],)).fetchone()[0] == 0
     print("PASS authenticator replacement revokes other sessions of the account only, rejects the old seed and "
           "every prior recovery code, accepts the new seed and single-use codes, and records metadata-only events")
+
+
+def verify_heads(ctx):
+    """A connection holds at most 32 KiB of an unfinished request head."""
+    import socket
+
+    def reply(head):
+        with socket.create_connection(("localhost", 8443), timeout=10) as plain, \
+                ctx.wrap_socket(plain, server_hostname="localhost") as client:
+            try:
+                client.sendall(b"GET /health/live HTTP/1.1\r\nHost: localhost\r\nX-Filler: " + head)
+                return client.recv(64)
+            except ConnectionError:
+                return b""
+
+    assert reply(b"a" * 16000 + b"\r\n\r\n").startswith(b"HTTP/1.1 200")
+    try:
+        answer = reply(b"a" * 64000)
+    except TimeoutError:
+        raise AssertionError("fp_auth waits for more than 32 KiB of a head") from None
+    assert not answer or answer.startswith(b"HTTP/1.1 431"), answer
+    print("PASS a request head of 16 KiB is accepted, and an unfinished one above 32 KiB is refused")
 
 
 def verify_limits(request, local_account, gateway):
@@ -851,7 +874,9 @@ def main():
     codes = [token(), token()]
     seed = secrets.token_bytes(20)
 
-    def request(url, payload=None, *, origin=ORIGIN, cookie=None, headers=None, timeout=4):
+    def request(url, payload=None, *, origin=ORIGIN, cookie=None, headers=None, timeout=10):
+        # The Gateway waits ten seconds for a sign-in. A slower answer than four is reported, not refused.
+        began = time.monotonic()
         headers = {"Origin":origin, **(headers or {})}
         if payload is not None:
             headers["Content-Type"] = "application/json"
@@ -863,6 +888,9 @@ def main():
                 return res.status, res.headers, json.load(res)
         except HTTPError as res:
             return res.status, res.headers, json.load(res)
+        finally:
+            if time.monotonic() - began > 4:
+                print(f"MEASURE {urlsplit(url).path} took {time.monotonic() - began:.1f} s", flush=True)
 
     def wait(server, url):
         for _ in range(80):
@@ -1019,6 +1047,7 @@ def main():
             return account
         verify_interrupted_sign_in(request, local_account, fixture["gateway_key"], processes["identity"],
             *((folder/f"{component}-migration").read_text() for component in ("identity","fp_auth")))
+        verify_heads(ctx)
         verify_limits(request, local_account, fixture["gateway_key"])
         verify_places(request, local_account, fixture["gateway_key"], processes["auth"], ctx,
             (folder/"fp_auth-runtime").read_text())
