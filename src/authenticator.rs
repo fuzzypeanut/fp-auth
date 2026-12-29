@@ -91,7 +91,7 @@ pub async fn confirm(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<
         Ok(None) => return unavailable_ceremony(),
         Err(_) => return unavailable(),
     };
-    let attempt = match app.attempt_in(turn,&headers,peer,Some(&login)).await {
+    let attempt = match app.attempt_in(turn,&headers,Some(&login)).await {
         Ok(attempt) => attempt,
         Err(refused) => return refused,
     };

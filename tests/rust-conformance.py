@@ -414,7 +414,7 @@ def verify_known_browsers(request, admin, local_account, gateway, database):
           "it expires, the password or authenticator changes or the account is reset")
 
 
-def verify_interrupted_sign_in(request, local_account, identity, database, records):
+def verify_interrupted_sign_in(request, local_account, gateway, identity, database, records):
     """A code is spent in one transaction with its session. SIGSTOP makes Identity accept a request and not answer."""
     import psycopg
     from concurrent.futures import ThreadPoolExecutor
@@ -474,6 +474,31 @@ def verify_interrupted_sign_in(request, local_account, identity, database, recor
     assert request(AUTH+"/recover", recovery)[0] == 401
     assert sessions() == established
     assert dropped() == 1
+    # The Gateway's proof of an address expires while the request waits behind four others of that address.
+    waiting = local_account("waiting", 8)
+
+    def from_address(login, password, code, left):
+        proof = jwt(gateway, {"iss":"fixture-gateway","sub":"fixture-gateway","aud":"fp.auth","scope":"auth:client-address",
+            "address":"192.0.2.240","exp":int(time.time())+left-5}, "fp-client-address+jwt")
+        return request(AUTH+"/recover", {"login":login,"password":password,"code":code},
+                       headers={"X-FP-Client-Address":proof}, timeout=20)[0]
+
+    def counted(address):
+        with psycopg.connect(records, autocommit=True) as db:
+            return dict(db.execute("SELECT budget_window,attempts FROM auth_budget WHERE principal=%s",
+                                   (hashlib.sha256(f"address:{address}".encode()).digest(),)).fetchall())
+
+    before = counted("127.0.0.1")
+    with silent(), ThreadPoolExecutor(5) as pool:
+        time.sleep((1.1 - time.time() % 1) % 1)
+        first = [pool.submit(from_address, waiting["login"], waiting["password"], code, 30) for code in waiting["codes"][:4]]
+        time.sleep(.5)
+        # The proof is valid for between two and three seconds more, and Identity keeps the others for three.
+        last = pool.submit(from_address, "nobody", token(), token(), 2)
+        assert [reply.result() for reply in first] == [503] * 4
+        assert last.result() == 401
+    assert sum(counted("192.0.2.240").values()) == 1, counted("192.0.2.240")
+    assert counted("127.0.0.1") == before, "an attempt that waited counts for the address that the Gateway stated"
     # The list of passkeys asks Identity whether the account exists or not, so neither answer comes sooner.
     with silent():
         for login in (account["login"], "nobody"):
@@ -992,7 +1017,7 @@ def main():
             account["actor"] = admin("identity","operator","fixture","create-user",name)
             admin("identity","operator","fixture","link",provider,account["subject"],account["actor"])
             return account
-        verify_interrupted_sign_in(request, local_account, processes["identity"],
+        verify_interrupted_sign_in(request, local_account, fixture["gateway_key"], processes["identity"],
             *((folder/f"{component}-migration").read_text() for component in ("identity","fp_auth")))
         verify_limits(request, local_account, fixture["gateway_key"])
         verify_places(request, local_account, fixture["gateway_key"], processes["auth"], ctx,

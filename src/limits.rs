@@ -66,6 +66,8 @@ impl Drop for InHand {
 
 /// A request whose line lets it ask for a place. It holds the turn until its work is done.
 pub struct Turn {
+    /// The client's address, worked out once: the Gateway's proof of it can expire while the request waits.
+    client: IpAddr,
     _own: OwnedSemaphorePermit,
     _in_hand: InHand,
     until: Instant,
@@ -110,7 +112,7 @@ impl Limits {
             (turns, InHand { lines: self.lines.clone(), line })
         };
         let own = timeout_at(until, turns.acquire_owned()).await.ok()?.ok()?;
-        Some(Turn { _own: own, _in_hand: in_hand, until })
+        Some(Turn { client, _own: own, _in_hand: in_hand, until })
     }
 
     async fn place(&self, turn: Turn) -> Option<Place> {
@@ -227,17 +229,16 @@ impl App {
         -> Result<Attempt, Response>
     {
         let turn = self.turn(headers, peer, wait).await?;
-        self.attempt_in(turn, headers, peer, account).await
+        self.attempt_in(turn, headers, account).await
     }
 
-    pub async fn attempt_in(&self, turn: Turn, headers: &HeaderMap, peer: SocketAddr, account: Option<&str>) -> Result<Attempt, Response> {
+    pub async fn attempt_in(&self, turn: Turn, headers: &HeaderMap, account: Option<&str>) -> Result<Attempt, Response> {
         if let Some(login) = account
             && let Some(browser) = browsers::known(&self.db, headers, login).await.map_err(|_| unavailable())?
         {
             return self.admit(vec![(format!("browser:{}:{login}", HEXLOWER.encode(&browser)), ACCOUNT)], turn).await;
         }
-        let address = self.limits.client(headers, peer);
-        let mut counts = vec![(format!("address:{address}"), ADDRESS)];
+        let mut counts = vec![(format!("address:{}", turn.client), ADDRESS)];
         // An unknown account counts like any other, so the limit does not tell which ones exist.
         if let Some(login) = account { counts.push((format!("account:{login}"), ACCOUNT)); }
         self.admit(counts, turn).await
@@ -245,8 +246,7 @@ impl App {
 
     pub async fn ceremony(&self, headers: &HeaderMap, peer: SocketAddr, wait: Duration) -> Result<Attempt, Response> {
         let turn = self.turn(headers, peer, wait).await?;
-        let address = self.limits.client(headers, peer);
-        self.admit(vec![(format!("ceremonies:{address}"), CEREMONIES)], turn).await
+        self.admit(vec![(format!("ceremonies:{}", turn.client), CEREMONIES)], turn).await
     }
 
     async fn admit(&self, counts: Vec<(String, i32)>, turn: Turn) -> Result<Attempt, Response> {
