@@ -47,7 +47,7 @@ pub(crate) async fn start(app: &App, subject: Uuid, handle: &str) -> Response {
     let ceremony = Uuid::new_v4();
     let Ok(sealed) = credentials::seal(&app.key,&purpose(ceremony,subject),seed.to_vec()) else { return unavailable() };
     let started = async {
-        let mut tx = app.db.begin().await?;
+        let mut tx = credentials::begin(&app.db).await?;
         // One pending ceremony per account. Starting again cancels the earlier attempt.
         let expires: DateTime<Utc> = sqlx::query_scalar("INSERT INTO authenticator_replacement
             (id,account_id,session_digest,encrypted_totp,expires_at)
@@ -76,6 +76,10 @@ pub async fn confirm(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<
         return failure(StatusCode::BAD_REQUEST,"INVALID_REQUEST");
     }
     let Some(handle) = current_handle(&headers) else { return failure(StatusCode::UNAUTHORIZED,"AUTHENTICATION_REQUIRED") };
+    let turn = match app.turn(&headers,peer,STEP).await {
+        Ok(turn) => turn,
+        Err(refused) => return refused,
+    };
     let digest = session_digest(handle);
     let pending: Result<Option<(Uuid,String,Vec<u8>)>,_> = sqlx::query_as(
         "SELECT r.account_id,a.login,r.encrypted_totp FROM authenticator_replacement r
@@ -87,7 +91,7 @@ pub async fn confirm(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<
         Ok(None) => return unavailable_ceremony(),
         Err(_) => return unavailable(),
     };
-    let attempt = match app.attempt(&headers,peer,Some(&login),STEP).await {
+    let attempt = match app.attempt_in(turn,&headers,peer,Some(&login)).await {
         Ok(attempt) => attempt,
         Err(refused) => return refused,
     };
@@ -119,14 +123,17 @@ pub async fn confirm(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<
     response(StatusCode::OK,json!({"codes":codes}))
 }
 
-pub async fn cancel(State(app): State<Arc<App>>,headers: HeaderMap,
+pub async fn cancel(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<SocketAddr>,headers: HeaderMap,
     supplied: Result<Json<Cancel>,JsonRejection>) -> Response {
     if !app.origin_matches(&headers) { return failure(StatusCode::FORBIDDEN,"ACCESS_DENIED"); }
     let Ok(Json(body)) = supplied else { return failure(StatusCode::BAD_REQUEST,"INVALID_REQUEST") };
     let Some(handle) = current_handle(&headers) else { return failure(StatusCode::UNAUTHORIZED,"AUTHENTICATION_REQUIRED") };
-    let Some(_place) = app.limits.place(STEP).await else { return unavailable() };
+    let _place = match app.place(&headers,peer,STEP).await {
+        Ok(place) => place,
+        Err(refused) => return refused,
+    };
     let cancelled = async {
-        let mut tx = app.db.begin().await?;
+        let mut tx = credentials::begin(&app.db).await?;
         let account: Option<Uuid> = sqlx::query_scalar(
             "DELETE FROM authenticator_replacement WHERE id=$1 AND session_digest=$2 RETURNING account_id")
             .bind(body.ceremony_id).bind(session_digest(handle)).fetch_optional(&mut *tx).await?;
@@ -144,7 +151,7 @@ pub async fn cancel(State(app): State<Arc<App>>,headers: HeaderMap,
 }
 
 async fn record(db: &PgPool, action: &str, subject: Uuid) -> Result<()> {
-    let mut tx = db.begin().await?;
+    let mut tx = credentials::begin(db).await?;
     credentials::record(&mut tx,action,Some(subject)).await?;
     tx.commit().await?;
     Ok(())
@@ -155,7 +162,7 @@ async fn record(db: &PgPool, action: &str, subject: Uuid) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 async fn replace(db: &PgPool, ceremony: Uuid, subject: Uuid, digest: &[u8], pending: &[u8], sealed: Vec<u8>,
     step: i64, codes: &[String]) -> Result<bool> {
-    let mut tx = db.begin().await?;
+    let mut tx = credentials::begin(db).await?;
     let consumed: Option<Vec<u8>> = sqlx::query_scalar("DELETE FROM authenticator_replacement
         WHERE id=$1 AND account_id=$2 AND session_digest=$3 AND expires_at>clock_timestamp()
         RETURNING encrypted_totp")

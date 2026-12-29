@@ -132,8 +132,8 @@ async fn remember_actor(db: impl sqlx::PgExecutor<'_>, subject: Uuid, session: &
 /// request that Identity does not answer, or that the Gateway gives up, leaves it valid. The session leaves this
 /// service only after the commit, so one code never gives two. Identity may keep a session whose handle nobody
 /// received. A refusal by Identity spends the code.
-async fn sign_in(app: &App, headers: &HeaderMap, factors: Factors, attempt: Attempt) -> Result<Response> {
-    let Some((mut tx, (subject, ..))) = credentials::accept_factors(&app.db,&app.key,&app.dummy,factors).await?
+async fn sign_in(app: &App, headers: &HeaderMap, factors: Factors, mut attempt: Attempt) -> Result<Response> {
+    let Some((mut tx, (subject, ..))) = credentials::accept_factors(&app.db,&app.key,&app.dummy,factors,&mut attempt).await?
         else { return Ok(failure(StatusCode::UNAUTHORIZED,"AUTHENTICATION_REQUIRED")) };
     let reply = unless_dropped(app,subject,async {
         let reply = begin_session(app,&mut tx,headers,subject).await?;
@@ -167,7 +167,7 @@ async fn unless_dropped<T>(app: &App, subject: Uuid, finish: impl Future<Output 
             let Some((db, subject)) = self.0.take() else { return };
             tokio::spawn(async move {
                 let recorded = async {
-                    let mut tx = db.begin().await?;
+                    let mut tx = credentials::begin(&db).await?;
                     credentials::record(&mut tx,"sign_in_dropped",Some(subject)).await?;
                     Ok::<_,anyhow::Error>(tx.commit().await?)
                 };
@@ -215,13 +215,13 @@ async fn password_flow(app: Arc<App>, peer: SocketAddr, headers: HeaderMap,
         }
     } else { None };
     let signs_in = matches!(operation, PasswordOperation::Login | PasswordOperation::Recover);
-    let attempt = match app.attempt(&headers,peer,Some(&body.login),if signs_in { SIGN_IN } else { STEP }).await {
+    let mut attempt = match app.attempt(&headers,peer,Some(&body.login),if signs_in { SIGN_IN } else { STEP }).await {
         Ok(attempt) => attempt,
         Err(refused) => return refused,
     };
     let factors = Factors { login:body.login,password:body.password,code:body.code,recovery };
     if signs_in { return sign_in(&app,&headers,factors,attempt).await.unwrap_or_else(|_| unavailable()); }
-    match credentials::verify_factors(&app.db,&app.key,&app.dummy,factors).await {
+    match credentials::verify_factors(&app.db,&app.key,&app.dummy,factors,&mut attempt).await {
         Ok(Some((subject,previous,generation))) => {
             attempt.succeeded().await;
             // Identity itself binds administrator commands to the session's exact verified subject.
@@ -239,7 +239,7 @@ async fn password_flow(app: Arc<App>, peer: SocketAddr, headers: HeaderMap,
                     None => failure(StatusCode::UNAUTHORIZED,"AUTHENTICATION_REQUIRED"),
                 },
                 PasswordOperation::ChangePassword(replacement) =>
-                    match credentials::change_password(&app.db,subject,&previous,replacement).await {
+                    match credentials::change_password(&app.db,subject,&previous,replacement,&mut attempt).await {
                         Ok(true) => response(StatusCode::OK,json!({"status":"changed"})),
                         Ok(false) => failure(StatusCode::CONFLICT,"PASSWORD_CHANGED"),
                         Err(_) => unavailable(),
@@ -568,7 +568,7 @@ fn session_handles(headers: &HeaderMap) -> impl Iterator<Item = &str> + '_ {
         .filter(|(name,_)| *name == COOKIE).map(|(_,value)| value)
 }
 
-async fn logout(State(app): State<Arc<App>>,headers: HeaderMap) -> Response {
+async fn logout(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<SocketAddr>,headers: HeaderMap) -> Response {
     if !app.origin_matches(&headers) {
         return failure(StatusCode::FORBIDDEN,"ACCESS_DENIED");
     }
@@ -580,7 +580,10 @@ async fn logout(State(app): State<Arc<App>>,headers: HeaderMap) -> Response {
         if !credentials::valid_recovery(handle) {
             return failure(StatusCode::BAD_REQUEST,"INVALID_REQUEST");
         }
-        let Some(_place) = app.limits.place(STEP).await else { return unavailable() };
+        let _place = match app.place(&headers,peer,STEP).await {
+            Ok(place) => place,
+            Err(refused) => return refused,
+        };
         let Ok(proof) = app.proof(&app.workload,"identity:revoke") else { return unavailable() };
         let Ok(url) = app.identity.join("/internal/v1/identity/sessions/revoke") else { return unavailable() };
         let revoked = app.client.post(url).bearer_auth(proof).json(&json!({"handle":handle})).send().await;

@@ -6,10 +6,10 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use std::{net::{IpAddr, Ipv6Addr, SocketAddr}, sync::Arc, time::Duration};
-use tokio::{sync::{OwnedSemaphorePermit, Semaphore}, time::timeout};
+use std::{collections::HashMap, net::{IpAddr, Ipv6Addr, SocketAddr}, sync::{Arc, Mutex, PoisonError}, time::Duration};
+use tokio::{sync::{OwnedSemaphorePermit, Semaphore}, time::{Instant, timeout_at}};
 use data_encoding::HEXLOWER;
-use crate::{App, browsers, failure, unavailable};
+use crate::{App, browsers, credentials, failure, unavailable};
 
 /// Failed attempts in a minute. Those for an account count over all addresses.
 const ADDRESS: i32 = 60;
@@ -19,8 +19,11 @@ const CEREMONIES: i32 = 600;
 
 /// Requests that run at once. Each can need the 19 MiB of a password hash.
 pub const PLACES: usize = 8;
-/// Requests that wait for a place. Any further one is refused at once.
-const WAITING: usize = 256;
+/// Requests in hand, with those that wait. Any further one is refused at once.
+const IN_HAND: usize = 1024;
+/// The part of both that one client line can have. The others of a line wait behind each other, not before other lines.
+const LINE_PLACES: usize = 4;
+const LINE_IN_HAND: usize = 128;
 /// The Gateway gives a sign-in ten seconds, of which Identity can take three, and every other request two.
 pub const SIGN_IN: Duration = Duration::from_secs(6);
 pub const STEP: Duration = Duration::from_secs(1);
@@ -31,17 +34,54 @@ const PROOF_TYPE: &str = "fp-client-address+jwt";
 
 pub struct Limits {
     places: Arc<Semaphore>,
-    waiting: Semaphore,
+    lines: Arc<Mutex<Lines>>,
     gateway: Option<DecodingKey>,
+}
+
+/// The requests in hand of all client lines, and of each one with the turns that it may have at once.
+#[derive(Default)]
+struct Lines {
+    in_hand: usize,
+    each: HashMap<IpAddr, (usize, Arc<Semaphore>)>,
+}
+
+/// One request in hand of a line.
+struct InHand {
+    lines: Arc<Mutex<Lines>>,
+    line: IpAddr,
+}
+
+impl Drop for InHand {
+    fn drop(&mut self) {
+        let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        lines.in_hand -= 1;
+        if let Some((count, _)) = lines.each.get_mut(&self.line) {
+            *count -= 1;
+            if *count == 0 { lines.each.remove(&self.line); }
+        }
+    }
+}
+
+/// A request whose line lets it ask for a place. It holds the turn until its work is done.
+pub struct Turn {
+    _own: OwnedSemaphorePermit,
+    _in_hand: InHand,
+    until: Instant,
+}
+
+/// One of the places, with the turn that it was given to.
+pub struct Place {
+    _place: OwnedSemaphorePermit,
+    _turn: Turn,
 }
 
 #[derive(Deserialize)]
 struct ClientAddress { scope: String, address: IpAddr }
 
-/// One client can have many IPv6 addresses, but they share a network of 64 bits.
-fn network(address: IpAddr) -> IpAddr {
+/// The network of an IPv6 address with this many bits. An IPv4 address stands for itself.
+fn network(address: IpAddr, bits: u32) -> IpAddr {
     match address.to_canonical() {
-        IpAddr::V6(address) => Ipv6Addr::from_bits(address.to_bits() >> 64 << 64).into(),
+        IpAddr::V6(address) => Ipv6Addr::from_bits(address.to_bits() >> (128 - bits) << (128 - bits)).into(),
         address => address,
     }
 }
@@ -49,13 +89,31 @@ fn network(address: IpAddr) -> IpAddr {
 impl Limits {
     /// GATEWAY is the public key of the Gateway before this service. Without one, a client is the peer address.
     pub fn new(gateway: Option<DecodingKey>) -> Self {
-        Self { places: Arc::new(Semaphore::new(PLACES)), waiting: Semaphore::new(WAITING), gateway }
+        Self { places: Arc::new(Semaphore::new(PLACES)), lines: Arc::default(), gateway }
     }
 
-    pub async fn place(&self, wait: Duration) -> Option<OwnedSemaphorePermit> {
-        if let Ok(place) = self.places.clone().try_acquire_owned() { return Some(place); }
-        let _waiting = self.waiting.try_acquire().ok()?;
-        timeout(wait, self.places.clone().acquire_owned()).await.ok()?.ok()
+    /// Waits for the turn of the client's line, and at most until WAIT is over for its place too.
+    async fn turn(&self, client: IpAddr, wait: Duration) -> Option<Turn> {
+        let until = Instant::now() + wait;
+        // A provider gives a customer up to 256 networks of 64 bits.
+        let line = network(client, 56);
+        let (turns, in_hand) = {
+            let mut lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+            if lines.in_hand >= IN_HAND { return None; }
+            let (count, turns) = lines.each.entry(line).or_insert_with(|| (0, Arc::new(Semaphore::new(LINE_PLACES))));
+            if *count >= LINE_IN_HAND { return None; }
+            *count += 1;
+            let turns = turns.clone();
+            lines.in_hand += 1;
+            (turns, InHand { lines: self.lines.clone(), line })
+        };
+        let own = timeout_at(until, turns.acquire_owned()).await.ok()?.ok()?;
+        Some(Turn { _own: own, _in_hand: in_hand, until })
+    }
+
+    async fn place(&self, turn: Turn) -> Option<Place> {
+        let place = timeout_at(turn.until, self.places.clone().acquire_owned()).await.ok()?.ok()?;
+        Some(Place { _place: place, _turn: turn })
     }
 
     fn stated(&self, headers: &HeaderMap) -> Option<IpAddr> {
@@ -72,7 +130,7 @@ impl Limits {
 
     /// The address that the Gateway states, or that of the caller itself.
     fn client(&self, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
-        network(self.stated(headers).unwrap_or(peer.ip()))
+        network(self.stated(headers).unwrap_or(peer.ip()), 64)
     }
 }
 
@@ -81,7 +139,7 @@ pub struct Attempt {
     db: PgPool,
     window: i64,
     counts: Counts,
-    _place: OwnedSemaphorePermit,
+    place: Option<Place>,
 }
 
 type Counts = Vec<([u8; 32], i32)>;
@@ -104,9 +162,18 @@ fn limited() -> Response {
 }
 
 impl Attempt {
+    /// Runs WORK, which needs the memory of a password hash, on a thread of its own. Such work goes on when the caller
+    /// gives up, so the place goes with it and is free only when it has ended.
+    pub async fn blocking<T: Send + 'static>(&mut self, work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+        let place = self.place.take();
+        let (place, done) = tokio::task::spawn_blocking(move || { let done = work(); (place, done) }).await?;
+        self.place = place;
+        Ok(done)
+    }
+
     /// Counts the attempt before it is checked, so that parallel attempts cannot exceed a limit together.
     async fn count(&self) -> Result<bool> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = credentials::begin(&self.db).await?;
         for (principal, limit) in &self.counts {
             let counted = sqlx::query("INSERT INTO auth_budget (principal,budget_window,attempts) VALUES ($1,$2,1)
                 ON CONFLICT (principal,budget_window) DO UPDATE SET attempts=auth_budget.attempts+1
@@ -130,34 +197,50 @@ impl Attempt {
 }
 
 impl App {
+    pub async fn turn(&self, headers: &HeaderMap, peer: SocketAddr, wait: Duration) -> Result<Turn, Response> {
+        self.limits.turn(self.limits.client(headers, peer), wait).await.ok_or_else(unavailable)
+    }
+
+    /// The place of a request that cannot fail for its client, such as a sign-out.
+    pub async fn place(&self, headers: &HeaderMap, peer: SocketAddr, wait: Duration) -> Result<Place, Response> {
+        let turn = self.turn(headers, peer, wait).await?;
+        self.limits.place(turn).await.ok_or_else(unavailable)
+    }
+
     /// Admits one attempt of the client, for an account if the request names one. A browser that knows the account has
     /// a limit of its own instead of those of the address and the account.
     pub async fn attempt(&self, headers: &HeaderMap, peer: SocketAddr, account: Option<&str>, wait: Duration)
         -> Result<Attempt, Response>
     {
+        let turn = self.turn(headers, peer, wait).await?;
+        self.attempt_in(turn, headers, peer, account).await
+    }
+
+    pub async fn attempt_in(&self, turn: Turn, headers: &HeaderMap, peer: SocketAddr, account: Option<&str>) -> Result<Attempt, Response> {
         if let Some(login) = account
             && let Some(browser) = browsers::known(&self.db, headers, login).await.map_err(|_| unavailable())?
         {
-            return self.admit(vec![(format!("browser:{}:{login}", HEXLOWER.encode(&browser)), ACCOUNT)], wait).await;
+            return self.admit(vec![(format!("browser:{}:{login}", HEXLOWER.encode(&browser)), ACCOUNT)], turn).await;
         }
         let address = self.limits.client(headers, peer);
         let mut counts = vec![(format!("address:{address}"), ADDRESS)];
         // An unknown account counts like any other, so the limit does not tell which ones exist.
         if let Some(login) = account { counts.push((format!("account:{login}"), ACCOUNT)); }
-        self.admit(counts, wait).await
+        self.admit(counts, turn).await
     }
 
     pub async fn ceremony(&self, headers: &HeaderMap, peer: SocketAddr, wait: Duration) -> Result<Attempt, Response> {
+        let turn = self.turn(headers, peer, wait).await?;
         let address = self.limits.client(headers, peer);
-        self.admit(vec![(format!("ceremonies:{address}"), CEREMONIES)], wait).await
+        self.admit(vec![(format!("ceremonies:{address}"), CEREMONIES)], turn).await
     }
 
-    async fn admit(&self, counts: Vec<(String, i32)>, wait: Duration) -> Result<Attempt, Response> {
+    async fn admit(&self, counts: Vec<(String, i32)>, turn: Turn) -> Result<Attempt, Response> {
         let counts = counts.into_iter().map(|(name, limit)| (Sha256::digest(name).into(), limit)).collect();
         // A client above its limit does not take the place of others in the queue.
         if exceeded(&self.db, &counts).await.map_err(|_| unavailable())? { return Err(limited()); }
-        let place = self.limits.place(wait).await.ok_or_else(unavailable)?;
-        let attempt = Attempt { db: self.db.clone(), window: window(), counts, _place: place };
+        let place = self.limits.place(turn).await.ok_or_else(unavailable)?;
+        let attempt = Attempt { db: self.db.clone(), window: window(), counts, place: Some(place) };
         if !attempt.count().await.map_err(|_| unavailable())? { return Err(limited()); }
         Ok(attempt)
     }
@@ -208,19 +291,79 @@ mod tests {
         assert_eq!(Limits::new(None).client(&proof(gateway, PROOF_TYPE, json!({})), "10.0.0.2:1".parse().unwrap()).to_string(), "10.0.0.2");
     }
 
+    fn line(number: u32) -> IpAddr { IpAddr::V4(number.into()) }
+
+    async fn place(limits: &Limits, client: IpAddr, wait: Duration) -> Option<Place> {
+        limits.place(limits.turn(client, wait).await?).await
+    }
+
+    const MOMENT: Duration = Duration::from_millis(20);
+    const LONG: Duration = Duration::from_secs(30);
+
     #[tokio::test]
-    async fn requests_wait_a_moment_for_a_place_and_only_so_many() {
+    async fn one_line_never_takes_every_place() {
         let limits = Arc::new(Limits::new(None));
         let mut held = Vec::new();
-        for _ in 0..PLACES { held.push(limits.place(Duration::ZERO).await.unwrap()); }
-        assert!(limits.place(Duration::from_millis(20)).await.is_none());
-        let waiting: Vec<_> = (0..WAITING).map(|_| {
+        // The networks of one customer are one line.
+        for number in 0..LINE_PLACES { held.push(place(&limits, format!("2001:db8:1:{number:x}::1").parse().unwrap(), MOMENT).await.unwrap()); }
+        assert!(place(&limits, "2001:db8:1:ff::1".parse().unwrap(), MOMENT).await.is_none());
+        // Whatever else that line asks for waits behind its own requests, and only so many.
+        let waiting: Vec<_> = (LINE_PLACES..LINE_IN_HAND).map(|number| {
             let limits = limits.clone();
-            tokio::spawn(async move { limits.place(Duration::from_secs(5)).await.is_some() })
+            tokio::spawn(async move { place(&limits, format!("2001:db8:1:{number:x}::1").parse().unwrap(), LONG).await.is_some() })
         }).collect();
-        while limits.waiting.available_permits() > 0 { tokio::task::yield_now().await; }
-        assert!(limits.place(Duration::from_secs(5)).await.is_none(), "the queue has an end");
+        while limits.lines.lock().unwrap().in_hand < LINE_IN_HAND { tokio::task::yield_now().await; }
+        assert!(limits.turn("2001:db8:1::1".parse().unwrap(), LONG).await.is_none(), "the line has an end");
+        assert!(place(&limits, "2001:db8:1:100::1".parse().unwrap(), Duration::ZERO).await.is_some(), "another line does not wait");
         drop(held);
         for request in waiting { assert!(request.await.unwrap()); }
+        let lines = limits.lines.lock().unwrap();
+        assert!(lines.in_hand == 0 && lines.each.is_empty(), "nothing remains of requests that ended");
+    }
+
+    #[tokio::test]
+    async fn all_lines_together_have_an_end() {
+        let limits = Limits::new(None);
+        let mut held = Vec::new();
+        for number in 0..PLACES as u32 { held.push(place(&limits, line(number), MOMENT).await.unwrap()); }
+        assert!(place(&limits, line(1000), MOMENT).await.is_none());
+        let turns = many_turns(&limits, IN_HAND - PLACES).await;
+        assert!(limits.turn(line(1_000_000), LONG).await.is_none());
+        drop(turns);
+        assert!(limits.turn(line(1_000_000), LONG).await.is_some());
+    }
+
+    async fn many_turns(limits: &Limits, count: usize) -> Vec<Turn> {
+        let mut turns = Vec::new();
+        for number in 0..count { turns.push(limits.turn(line(5000 + number as u32), MOMENT).await.unwrap()); }
+        turns
+    }
+
+    /// The hash goes on without its caller. A place that is free before it ends lets more of them run than there are places.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn work_whose_caller_left_keeps_its_place() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let limits = Arc::new(Limits::new(None));
+        let db = PgPool::connect_lazy("postgresql://localhost/none").unwrap();
+        let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let callers: Vec<_> = (0..60).map(|number| {
+            let (limits, db, running, most) = (limits.clone(), db.clone(), running.clone(), most.clone());
+            tokio::spawn(async move {
+                let place = place(&limits, line(number), LONG).await;
+                let mut attempt = Attempt { db, window: 0, counts: Vec::new(), place };
+                attempt.blocking(move || {
+                    most.fetch_max(running.fetch_add(1, SeqCst) + 1, SeqCst);
+                    std::thread::sleep(MOMENT);
+                    running.fetch_sub(1, SeqCst);
+                }).await
+            })
+        }).collect();
+        for caller in callers {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            caller.abort();
+        }
+        while limits.lines.lock().unwrap().in_hand > 0 { tokio::time::sleep(MOMENT).await; }
+        assert_eq!(running.load(SeqCst), 0);
+        assert!((1..=PLACES).contains(&most.load(SeqCst)), "{} ran at once", most.load(SeqCst));
     }
 }

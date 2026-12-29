@@ -13,7 +13,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use uuid::Uuid;
 use webauthn_rs::prelude::*;
 
-use crate::{App, CredentialRequest, begin_session, credentials::{Factors, verify_factors}, failure, limits::{Attempt, SIGN_IN, STEP}, unavailable, unless_dropped, response};
+use crate::{App, CredentialRequest, begin_session, credentials::{self, Factors, verify_factors}, failure, limits::{Attempt, SIGN_IN, STEP}, unavailable, unless_dropped, response};
 
 const COOKIE: &str = "__Host-fp_passkey";
 
@@ -67,13 +67,13 @@ pub async fn begin_enrollment(State(app): State<Arc<App>>,ConnectInfo(peer): Con
     if !credentials_valid(&supplied) {
         return failure(StatusCode::BAD_REQUEST,"INVALID_REQUEST");
     }
-    let attempt = match attempt(&app,peer,&headers,Some(&supplied.login),STEP).await {
+    let mut attempt = match attempt(&app,peer,&headers,Some(&supplied.login),STEP).await {
         Ok(attempt) => attempt,
         Err(refused) => return refused,
     };
     let login = supplied.login.clone();
     let factors = Factors { login:supplied.login,password:supplied.password,code:supplied.code,recovery:false };
-    let (subject,generation) = match verify_factors(&app.db,&app.key,&app.dummy,factors).await {
+    let (subject,generation) = match verify_factors(&app.db,&app.key,&app.dummy,factors,&mut attempt).await {
         Ok(Some((subject,_,generation))) => (subject,generation),
         Ok(None) => return denied(),
         Err(_) => return unavailable(),
@@ -160,7 +160,7 @@ async fn verify(app: &App, body: Complete) -> Result<Option<Uuid>> {
         serde_json::from_value::<PublicKeyCredential>(body.credential)) else { return Ok(None) };
     let Ok((subject,id)) = app.webauthn.identify_discoverable_authentication(&credential) else { return Ok(None) };
     if !(1..=1024).contains(&id.len()) { return Ok(None); }
-    let mut tx = app.db.begin().await?;
+    let mut tx = credentials::begin(&app.db).await?;
     let found: Option<DbJson<Passkey>> = sqlx::query_scalar("SELECT p.credential FROM passkey_credential p
         JOIN local_account a ON a.id=p.account_id WHERE p.id=$1 AND p.account_id=$2 AND a.enabled FOR UPDATE OF p")
         .bind(id).bind(subject).fetch_optional(&mut *tx).await?;
@@ -188,7 +188,7 @@ pub async fn finish_authentication(State(app): State<Arc<App>>,ConnectInfo(peer)
         Ok(Some(subject)) => {
             attempt.succeeded().await;
             let mut res = unless_dropped(&app,subject,async {
-                let mut tx = app.db.begin().await?;
+                let mut tx = credentials::begin(&app.db).await?;
                 let reply = begin_session(&app,&mut tx,&headers,subject).await?;
                 tx.commit().await?;
                 Ok::<_,anyhow::Error>(reply)

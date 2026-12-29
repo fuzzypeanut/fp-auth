@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import ssl
@@ -251,6 +252,88 @@ def verify_limits(request, local_account, gateway):
     assert time.time() // 60 == minute, "the counts did not fall into one minute"
     print("PASS failed attempts are limited to 60 for a client address (an IPv6 /64) and 8 for an account over all addresses; "
           "successful ones do not count, and only the Gateway states an address")
+
+
+def verify_places(request, local_account, gateway, service, ctx, database):
+    """One client can neither take every place nor free one before its password hash has ended."""
+    import psycopg
+    from concurrent.futures import ThreadPoolExecutor
+    from http.client import HTTPException, HTTPSConnection
+    from threading import Event
+    member = local_account("places", 8)
+
+    def proof(address):
+        return {"X-FP-Client-Address":jwt(gateway, {"iss":"fixture-gateway","sub":"fixture-gateway","aud":"fp.auth",
+            "scope":"auth:client-address","address":address,"exp":int(time.time())+30}, "fp-client-address+jwt")}
+
+    def right(address):
+        began = time.monotonic()
+        status = request(AUTH+"/recover", {"login":member["login"],"password":member["password"],"code":member["codes"].pop()},
+                         headers=proof(address), timeout=10)[0]
+        return status, f"{time.monotonic() - began:.1f} s"
+
+    # One processor, as in an installation. Password hashes then take long enough to run beside each other.
+    everywhere = os.sched_getaffinity(service.pid)
+
+    def run_on(processors):
+        for thread in os.listdir(f"/proc/{service.pid}/task"):
+            os.sched_setaffinity(int(thread), processors)
+
+    run_on({min(everywhere)})
+    # Clients that leave while their password is checked. Each is a line of its own.
+    status = Path(f"/proc/{service.pid}/status")
+    Path(f"/proc/{service.pid}/clear_refs").write_text("5")
+
+    def leave(number):
+        try:
+            request(AUTH+"/recover", {"login":f"left-{number}","password":token(),"code":token()},
+                    headers=proof(f"198.51.{number // 250}.{number % 250}"), timeout=.05 + number % 8 * .05)
+        except (TimeoutError, URLError):
+            pass
+
+    with ThreadPoolExecutor(60) as pool:
+        list(pool.map(leave, range(400)))
+    assert right("192.0.2.200")[0] == 200
+    most = int(re.search(r"VmHWM:\s+(\d+) kB", status.read_text())[1]) // 1024
+    print(f"MEASURE fp_auth memory at most {most} MiB while callers leave")
+    assert most < 200, f"{most} MiB: more hashes than places ran at once"
+
+    time.sleep(1.5)
+    with psycopg.connect(database, autocommit=True) as db:
+        left = db.execute("SELECT count(*) FROM pg_stat_activity WHERE usename=current_user AND state LIKE 'idle in transaction%'"
+                          " AND state_change<clock_timestamp()-interval '1 second'").fetchone()[0]
+    assert left == 0, f"callers that left keep {left} transactions open"
+
+    # One client signs out all the time on many connections. Another one signs in meanwhile.
+    done = Event()
+
+    def sign_out(_):
+        replies = 0
+        while not done.is_set():
+            try:
+                connection = HTTPSConnection("localhost", 8443, context=ctx, timeout=10)
+                while not done.is_set():
+                    connection.request("POST", "/api/v1/auth/local/logout", "{}", {"Origin":ORIGIN,
+                        "Content-Type":"application/json", "Cookie":"__Host-fp_session="+token(), **header})
+                    connection.getresponse().read()
+                    replies += 1
+            except (OSError, HTTPException):
+                continue
+        return replies
+
+    header = proof("192.0.2.201")
+    with ThreadPoolExecutor(400) as pool:
+        busy = [pool.submit(sign_out, number) for number in range(400)]
+        try:
+            time.sleep(2)
+            replies = [right(f"192.0.2.{210 + number}") for number in range(6)]
+        finally:
+            done.set()
+        assert sum(reply.result() for reply in busy) > 400
+    assert [reply[0] for reply in replies] == [200] * 6, replies
+    run_on(everywhere)
+    print("PASS callers that leave during a password hash keep their place until it ends, and one client that signs out on "
+          "many connections does not keep others from signing in")
 
 
 def verify_known_browsers(request, admin, local_account, gateway, database):
@@ -907,6 +990,8 @@ def main():
         verify_interrupted_sign_in(request, local_account, processes["identity"],
             *((folder/f"{component}-migration").read_text() for component in ("identity","fp_auth")))
         verify_limits(request, local_account, fixture["gateway_key"])
+        verify_places(request, local_account, fixture["gateway_key"], processes["auth"], ctx,
+            (folder/"fp_auth-runtime").read_text())
         verify_known_browsers(request, admin, local_account, fixture["gateway_key"], (folder/"fp_auth-migration").read_text())
         if os.environ.get("FP_TEST_REPLACE_AUTHENTICATOR") == "1":
             verify_authenticator_replacement(request, local_account, (folder/"fp_auth-migration").read_text())

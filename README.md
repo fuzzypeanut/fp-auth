@@ -42,7 +42,13 @@ After a sign-in the browser gets a random token in the cookie `__Host-fp_browser
 
 What remains: while the 8 failed attempts of a minute for an account are used up, its owner cannot sign in with a password on a new browser. A passkey still works, because it counts for the address only. Passkey sign-ins do not use the cookie, so when an address has used up its 60, they wait for the next minute. Apply migration 0012 first.
 
-Eight requests run at once, because each password hash needs 19 MiB. Up to 256 more wait for a place: a sign-in for at most six seconds, every other request for one. After that the answer is `503`.
+### Places
+
+Eight requests run at once, because each password hash needs 19 MiB. A hash keeps its place until it ends, also when the caller has left. Other requests wait for a place: a sign-in for at most six seconds, every other request for one. After that the answer is `503`.
+
+One client address has at most 4 of the places and 128 requests in hand, with those that wait. Its further requests wait behind its own ones, not before those of others. This holds for every request that needs a place, with sign-outs. An IPv6 address counts as its /56 network here, because providers give a customer up to 256 networks of 64 bits. All addresses together have 1,024 requests in hand.
+
+What remains: somebody with eight or more IPv4 addresses or /56 networks can still fill all 1,024, and then everybody gets `503` until there is room again. With fewer, the sign-ins of others take longer. People who share an address share its places and its queue, so one of them can keep the others waiting there, also on a known browser.
 
 ## Single use of codes
 

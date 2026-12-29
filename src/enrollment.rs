@@ -90,7 +90,7 @@ pub async fn setup(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<So
 pub async fn finish(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<SocketAddr>,headers: HeaderMap,
     supplied: Result<Json<Finish>,JsonRejection>) -> Response {
     let Ok(Json(body)) = supplied else { return failure(StatusCode::BAD_REQUEST,"INVALID_REQUEST") };
-    let attempt = match authorize(&app,&headers,peer,&body.token).await {
+    let mut attempt = match authorize(&app,&headers,peer,&body.token).await {
         Ok(attempt) => attempt,
         Err(refused) => return refused,
     };
@@ -116,9 +116,9 @@ pub async fn finish(State(app): State<Arc<App>>,ConnectInfo(peer): ConnectInfo<S
         Err(response) => return response,
     };
     attempt.succeeded().await;
-    let Ok(Ok(hash)) = tokio::task::spawn_blocking(move || credentials::password_hash(body.password)).await
+    let Ok(Ok(hash)) = attempt.blocking(move || credentials::password_hash(body.password)).await
         else { return unavailable() };
-    let Ok(mut tx) = app.db.begin().await else { return unavailable() };
+    let Ok(mut tx) = credentials::begin(&app.db).await else { return unavailable() };
     match credentials::insert_account(&mut tx,&app.key,subject,&body.login,&hash,seed).await {
         Ok(true) => (),
         Ok(false) => return failure(StatusCode::CONFLICT,"ENROLLMENT_CONFLICT"),
