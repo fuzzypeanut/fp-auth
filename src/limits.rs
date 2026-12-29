@@ -1,7 +1,9 @@
 //! How many attempts fail in a minute, for each client address and each account, and how many requests run at once.
 use anyhow::Result;
 use axum::{http::{HeaderMap, HeaderValue, StatusCode, header}, response::Response};
+use axum_server::{Address, Server};
 use chrono::Utc;
+use hyper_util::rt::TokioTimer;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, errors::ErrorKind};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -27,6 +29,18 @@ const LINE_IN_HAND: usize = 128;
 /// The Gateway gives a sign-in ten seconds, of which Identity can take three, and every other request two.
 pub const SIGN_IN: Duration = Duration::from_secs(6);
 pub const STEP: Duration = Duration::from_secs(1);
+
+/// Time for a request head, and for a connection without one. The Gateway keeps an idle connection for 90 seconds.
+pub const IDLE: Duration = Duration::from_secs(180);
+/// An unfinished head costs memory before any limit of this file applies.
+const HEAD: usize = 32 * 1024;
+
+/// Only HTTP/1: with both versions the time starts after the client has sent enough to tell them apart.
+pub fn connections<A: Address, Acceptor>(server: Server<A, Acceptor>, idle: Duration) -> Server<A, Acceptor> {
+    let mut server = server.http1_only();
+    server.http_builder().http1().timer(TokioTimer::new()).header_read_timeout(idle).max_buf_size(HEAD);
+    server
+}
 
 /// The Gateway's signed statement of the client's address. Its type and audience are used for nothing else.
 const PROOF_HEADER: &str = "x-fp-client-address";
@@ -357,6 +371,32 @@ mod tests {
         let mut turns = Vec::new();
         for number in 0..count { turns.push(limits.turn(line(5000 + number as u32), MOMENT).await.unwrap()); }
         turns
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_without_a_complete_head_ends() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = axum::Router::new().route("/", axum::routing::get(|| async { "answer" }));
+        tokio::spawn(connections(axum_server::from_tcp(listener).unwrap(), 25 * MOMENT).serve(router.into_make_service()));
+        for (sent, answered) in [
+            ("", false),
+            ("PRI ", false),
+            ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\u{4}\0\0\0\0\0", false),
+            ("GET / HTTP/1.1\r\nHost: loc", false),
+            ("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", true),
+        ] {
+            let received = tokio::task::spawn_blocking(move || {
+                let mut client = std::net::TcpStream::connect(address).unwrap();
+                client.set_read_timeout(Some(LONG)).unwrap();
+                client.write_all(sent.as_bytes()).unwrap();
+                let mut received = Vec::new();
+                client.read_to_end(&mut received).map(|_| received)
+            }).await.unwrap().unwrap_or_else(|error| panic!("{sent:?} stays open: {error}"));
+            assert_eq!(received.ends_with(b"answer"), answered, "{sent:?}");
+        }
     }
 
     /// The hash goes on without its caller. A place that is free before it ends lets more of them run than there are places.

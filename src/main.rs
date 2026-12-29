@@ -667,12 +667,10 @@ async fn main() -> Result<()> {
                 .layer(DefaultBodyLimit::max(8192)).with_state(Arc::new(app));
             let addr: SocketAddr = env::var("FP_AUTH_LISTEN").unwrap_or_else(|_| "0.0.0.0:8443".into()).parse()?;
             let tls = RustlsConfig::from_pem_file("/run/fp/tls.crt","/run/fp/tls.key").await?;
-            let mut server = axum_server::bind_rustls(addr,tls);
-            // An unfinished head costs memory before any limit applies. The time also ends an idle connection, so it is
-            // longer than the 90 seconds for which the Gateway keeps one.
-            server.http_builder().http1().timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(std::time::Duration::from_secs(180)).max_buf_size(32 * 1024);
-            server.serve(router.into_make_service_with_connect_info::<SocketAddr>()).await?;
+            let mut http1 = (*tls.get_inner()).clone();
+            http1.alpn_protocols = vec![b"http/1.1".to_vec()];
+            tls.reload_from_config(Arc::new(http1));
+            limits::connections(axum_server::bind_rustls(addr,tls),limits::IDLE).serve(router.into_make_service_with_connect_info::<SocketAddr>()).await?;
         }
         _ => bail!("usage: fp-auth [serve|migrate|operator COMMAND]"),
     }

@@ -229,6 +229,12 @@ def verify_heads(ctx):
             except ConnectionError:
                 return b""
 
+    offer = ssl.create_default_context(cafile=CERT)
+    offer.set_alpn_protocols(["h2", "http/1.1"])
+    with socket.create_connection(("localhost", 8443), timeout=10) as plain, \
+            offer.wrap_socket(plain, server_hostname="localhost") as client:
+        assert client.selected_alpn_protocol() == "http/1.1", client.selected_alpn_protocol()
+
     assert reply(b"a" * 16000 + b"\r\n\r\n").startswith(b"HTTP/1.1 200")
     try:
         answer = reply(b"a" * 64000)
