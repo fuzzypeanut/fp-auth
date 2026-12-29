@@ -1,7 +1,7 @@
 {
   "platform": {
     "repository": "https://github.com/fuzzypeanut/fuzzypeanut",
-    "commit": "fb516419a613cc97d706dc2c2c4b9553d3500a96"
+    "commit": "55faec5a697ed3d0f83c8da3bb2b6dd53398bd55"
   },
   "components": []
 }
